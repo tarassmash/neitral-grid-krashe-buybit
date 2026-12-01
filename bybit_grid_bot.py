@@ -486,9 +486,23 @@ class Grid:
         if self.a.dry:
             return
         kw = {}
+        q = self.order_qty(i)
         if self.closes(side, idx):
             kw["reduceOnly"] = True
-        q = self.order_qty(i)
+            # позиция на бирже обновляется с задержкой после исполнения: ждём, пока нога появится,
+            # и не ставим закрывающий лот больше её размера (иначе 110017 и ордер превращался в открытие шорта)
+            leg = 0.0
+            for _ in range(4):
+                leg = sum(float(sz) for _sd, sz, ix in positions(self.s, self.sym) if ix == idx)
+                if leg > 0:
+                    break
+                time.sleep(0.7)
+            if leg <= 0:
+                self.want[i] = (side, 2 if side == "Sell" else 1)   # закрывать нечего — уровень на открытие
+                return
+            q = min(D(q), round_step(D(leg), self.ins["qty_step"]))
+            if q < self.ins["min_qty"]:
+                return
         try:
             r = api(self.s.place_order, category=CAT, symbol=self.sym, side=side, orderType="Limit",
                     qty=str(q), price=str(self.levels[i]), timeInForce="GTC", positionIdx=idx, **kw)
@@ -544,6 +558,13 @@ class Grid:
     def sync(self):
         r = api(self.s.get_open_orders, category=CAT, symbol=self.sym, limit=50)
         open_ids = {o["orderId"] for o in r["result"]["list"]}
+        if not self.closing:
+            for oid in open_ids - set(self.live):          # лишние ордера (дубли): сетка их не ведёт — снимаем
+                try:
+                    self.s.cancel_order(category=CAT, symbol=self.sym, orderId=oid)
+                    log.warning("%s: снял лишний ордер %s (не из сетки)", self.sym, oid)
+                except Exception:  # noqa: BLE001
+                    pass
         for oid in [x for x in self.live if x not in open_ids]:
             info = self.order_info(oid)
             if info is not None:
