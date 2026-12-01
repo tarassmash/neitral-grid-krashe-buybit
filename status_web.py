@@ -50,6 +50,8 @@ def set_symbol(sym):
         pass
 CONTROL_KEY = os.getenv("CONTROL_KEY", "")
 BRAIN = None
+SCAN = {"running": False, "time": None, "rows": [], "checked": 0, "th": None, "error": ""}
+SCAN_FN = None   # задаёт bybit_grid_bot.main(): запускает скан в фоне
 
 # Параметры сетки, которые задаёшь руками на странице (хранятся на диске).
 PARAM_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "params.json")
@@ -62,6 +64,7 @@ PARAM_SPEC = {
     "trail_pull": (0.25, 0.05, 20.0, "Відкат від піку, %"),
     "max_loss": (25.0, 0.0, 100.0, "Стоп, % маржі (0 = без стопа)"),
     "lotk": (1.15, 1.0, 3.0, "Ріст лота до країв (1 = рівні)"),
+    "swing_pct": (0.4, 0.1, 5.0, "Скан: мін. розмах руху, %"),
 }
 PARAMS = {k: v[0] for k, v in PARAM_SPEC.items()}
 try:
@@ -115,6 +118,7 @@ def snapshot():
     data["uptime_min"] = round((time.time() - STATUS["started"]) / 60, 1)
     data["logs"] = list(LOGS)[-200:]
     data["params"] = dict(PARAMS)
+    data["swingscan"] = dict(SCAN)
     return data
 
 
@@ -155,6 +159,15 @@ def render():
         for h in reversed(s["history"][-20:])
     ) or '<tr><td colspan="5" class="muted">Закрытых сеток пока нет</td></tr>'
 
+    sc = s.get("swingscan") or {}
+    scan_rows = "".join(
+        f"<tr style=\"cursor:pointer\" onclick=\"document.querySelector('input[name=symbol]').value='{escape(r['symbol'])}'\">"
+        f"<td><b>{escape(r['symbol'])}</b></td><td>{r['swings']}</td><td>{r['avg']:.2f}%</td><td>{r['range']:.2f}%</td>"
+        f"<td>{r['er']:.2f}</td><td>{r['turnover'] / 1e6:.0f}M</td></tr>" for r in sc.get("rows", [])
+    ) or '<tr><td colspan="6" class="muted">Натисни «Знайти волатильні (30 хв)»</td></tr>'
+    scan_h = (" · йде скан…" if sc.get("running") else
+              (f" · {time.strftime('%H:%M:%S UTC', time.gmtime(sc['time']))}, перевірено {sc.get('checked', 0)}, поріг {sc.get('th')}%"
+               if sc.get("time") else "")) + (f" · помилка: {escape(sc['error'])}" if sc.get("error") else "")
     err = f'<div class="err">{escape(s["error"])}</div>' if s["error"] else ""
     logs = escape("\n".join(reversed(s["logs"])))
     live = "РЕАЛЬНЫЙ" in str(s["mode"])
@@ -176,6 +189,7 @@ def render():
   <label class="pf"><span>Монета</span><input data-p name="symbol" placeholder="напр. AKE" value="{escape(s.get('manual_symbol') or '')}" autocomplete="off"></label>
   {fields}
   <button formaction="/api/params" class="start">Зберегти</button>
+  <button formaction="/api/scan" class="start">Знайти волатильні (30 хв)</button>
 </form>
 <p class="muted small">Повністю ручний режим: монету й параметри задаєш сам. «Старт» ставить одну сітку на вибрану монету навколо поточної ціни.
 Автопошуку монет немає. «Стоп» знімає ордери й закриває позицію лімітками. Після стопу по збитку бот теж лишається на паузі.
@@ -241,6 +255,9 @@ pre{{margin:0;max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,mo
   <div><span>PnL за сутки (UTC)</span><b>{_fmt(s.get('day_pnl'), 2)} $</b></div>
 </div></div>
 <div class="panel"><h2>Текущая сетка</h2>{grid_html}</div>
+<div class="panel"><h2>Найбільше рухів вгору-вниз за 30 хв{scan_h}</h2>
+<div class="scroll"><table><tr><th>Монета</th><th>Рухів</th><th>Сер. амплітуда</th><th>Діапазон 30хв</th><th>Тренд (ER)</th><th>Оборот 24г</th></tr>{scan_rows}</table></div>
+<p class="muted small">Рух = повний хід вгору або вниз не менше порога. Чим більше рухів і менший тренд (ER), тим краще для сітки. Натисни на монету — вона підставиться в поле.</p></div>
 <div class="panel"><h2>Закрытые сетки</h2>
 <div class="scroll"><table><tr><th>Время</th><th>Монета</th><th>Исполн.</th><th>Прибыль ≈</th><th>Причина</th></tr>{hist}</table></div></div>
 <div class="panel"><h2>Лог (новое сверху)</h2><pre>{logs}</pre></div>
@@ -364,6 +381,11 @@ class Handler(BaseHTTPRequestHandler):
             set_params(form)
             CONTROL["msg"] = "Збережено: " + (sym or "монету не вибрано")
             logging.getLogger("grid").info("Параметри зі сторінки: %s %s", sym or "—", PARAMS)
+        elif self.path.startswith("/api/scan"):
+            if SCAN_FN and not SCAN["running"]:
+                set_params(form)
+                SCAN_FN()
+                CONTROL["msg"] = "Шукаю монети з найбільшою кількістю рухів за 30 хв…"
         elif self.path.startswith("/api/start"):
             if CONTROL["paused"]:
                 CONTROL["paused"] = False

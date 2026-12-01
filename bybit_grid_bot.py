@@ -41,8 +41,11 @@ import os
 import shlex
 import signal
 import sys
+import threading
 import time
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+
+from concurrent.futures import ThreadPoolExecutor
 
 from pybit.unified_trading import HTTP
 
@@ -151,6 +154,73 @@ def analyze(kl, a):
 def klines(s, sym, n):
     r = api(s.get_kline, category=CAT, symbol=sym, interval="1", limit=n)
     return list(reversed(r["result"]["list"]))
+
+
+def swing_stats(kl, th):
+    """Зигзаг по 1m свечам (от старой к новой): сколько полных движений вверх/вниз не меньше th %%.
+    Возвращает (число движений, средняя амплитуда %%, диапазон за окно %%, трендовость ER) или None."""
+    if len(kl) < 10:
+        return None
+    h = [float(k[2]) for k in kl]
+    l = [float(k[3]) for k in kl]
+    c = [float(k[4]) for k in kl]
+    k = th / 100
+    legs, d, hi, lo = [], 0, c[0], c[0]
+    for i in range(1, len(kl)):
+        if d == 0:
+            if h[i] >= c[0] * (1 + k):
+                d, hi, lo = 1, h[i], c[0]
+            elif l[i] <= c[0] * (1 - k):
+                d, lo, hi = -1, l[i], c[0]
+        elif d == 1:
+            if h[i] > hi:
+                hi = h[i]
+            elif l[i] <= hi * (1 - k):
+                legs.append((hi - lo) / lo * 100)
+                d, lo = -1, l[i]
+        else:
+            if l[i] < lo:
+                lo = l[i]
+            elif h[i] >= lo * (1 + k):
+                legs.append((hi - lo) / lo * 100)
+                d, hi = 1, h[i]
+    path = sum(abs(c[i] - c[i - 1]) for i in range(1, len(c)))
+    er = abs(c[-1] - c[0]) / path if path > 0 else 1.0
+    rng = (max(h) - min(l)) / min(l) * 100
+    return len(legs), (sum(legs) / len(legs) if legs else 0.0), rng, er
+
+
+def run_scan(market, inst, th, min_turnover=5e6):
+    """Самые «качающиеся» USDT-перпетуалы за последние 30 минут: больше всего ходов вверх-вниз."""
+    web.SCAN.update(running=True, error="")
+    try:
+        tick = api(market.get_tickers, category=CAT)["result"]["list"]
+        syms = [(t["symbol"], float(t.get("turnover24h") or 0)) for t in tick
+                if t["symbol"] in inst and float(t.get("turnover24h") or 0) >= min_turnover]
+
+        def one(item):
+            sym, tv = item
+            try:
+                st = swing_stats(klines(market, sym, 31), th)
+            except Exception:  # noqa: BLE001
+                return None
+            if not st or st[0] == 0:
+                return None
+            n, avg, rng, er = st
+            return {"symbol": sym, "swings": n, "avg": avg, "range": rng, "er": er, "turnover": tv,
+                    "score": n * avg * (1 - min(er, 0.8))}
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            rows = [r for r in ex.map(one, syms) if r]
+        rows.sort(key=lambda r: (r["score"], r["swings"]), reverse=True)
+        web.SCAN.update(rows=rows[:25], time=time.time(), checked=len(syms), th=th)
+        log.info("Скан 30 хв: %d монет, %d з рухами ≥ %g%%, топ: %s", len(syms), len(rows), th,
+                 ", ".join(r["symbol"] for r in rows[:5]))
+    except Exception as e:  # noqa: BLE001
+        log.error("Скан не вдався: %s", e)
+        web.SCAN.update(error=str(e)[:200])
+    finally:
+        web.SCAN["running"] = False
 
 
 def positions(s, sym):
@@ -804,6 +874,13 @@ def main():
         wait_forever(err)
     inst = load_instruments(s)
     log.info("Инструментов: %d", len(inst))
+
+    market = HTTP(testnet=False)         # публичные свечи, ключи не нужны
+
+    def _scan():
+        if not web.SCAN["running"]:
+            threading.Thread(target=run_scan, args=(market, inst, float(web.PARAMS["swing_pct"])), daemon=True).start()
+    web.SCAN_FN = _scan
 
     grid = None
     last_bal = 0.0
