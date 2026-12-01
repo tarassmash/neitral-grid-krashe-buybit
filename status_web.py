@@ -49,7 +49,48 @@ def set_symbol(sym):
     except OSError:
         pass
 CONTROL_KEY = os.getenv("CONTROL_KEY", "")
-BRAIN = None   # нейросеть бота (nn.Brain), задаёт bybit_grid_bot.main()
+BRAIN = None
+
+# Параметры сетки, которые задаёшь руками на странице (хранятся на диске).
+PARAM_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "params.json")
+# имя: (по умолчанию, минимум, максимум, подпись)
+PARAM_SPEC = {
+    "deposit_pct": (90.0, 1.0, 95.0, "Маржа, % вільного балансу"),
+    "levels": (6, 2, 20, "Рівнів сітки"),
+    "width_pct": (6.0, 0.5, 50.0, "Ширина діапазону, %"),
+    "pos_tp": (0.5, 0.0, 20.0, "Трейлінг вмикається при плюсі, %"),
+    "trail_pull": (0.25, 0.05, 20.0, "Відкат від піку, %"),
+    "max_loss": (25.0, 0.0, 100.0, "Стоп, % маржі (0 = без стопа)"),
+    "lotk": (1.15, 1.0, 3.0, "Ріст лота до країв (1 = рівні)"),
+}
+PARAMS = {k: v[0] for k, v in PARAM_SPEC.items()}
+try:
+    with open(PARAM_FILE, encoding="utf-8") as _f:
+        for _k, _v in json.load(_f).items():
+            if _k in PARAMS:
+                PARAMS[_k] = _v
+except (OSError, ValueError):
+    pass
+
+
+def set_params(form):
+    """Прочитать параметры из формы (с проверкой границ) и сохранить на диск."""
+    for k, (dflt, lo, hi, _t) in PARAM_SPEC.items():
+        raw = (form.get(k) or [""])[0].replace(",", ".").strip()
+        if not raw:
+            continue
+        try:
+            v = float(raw)
+        except ValueError:
+            continue
+        v = min(hi, max(lo, v))
+        PARAMS[k] = int(round(v)) if k == "levels" else v
+    try:
+        os.makedirs(os.path.dirname(PARAM_FILE), exist_ok=True)
+        with open(PARAM_FILE, "w", encoding="utf-8") as f:
+            json.dump(PARAMS, f)
+    except OSError:
+        pass
 
 
 def update(**kw):
@@ -73,144 +114,8 @@ def snapshot():
     data["manual_symbol"] = CONTROL["symbol"]
     data["uptime_min"] = round((time.time() - STATUS["started"]) / 60, 1)
     data["logs"] = list(LOGS)[-200:]
-    data["nn"] = BRAIN.status() if BRAIN else None
+    data["params"] = dict(PARAMS)
     return data
-
-
-def svg_chart(series, w=560, h=190, xlabels=None, unit="", zero=False):
-    """Простой линейный график в SVG. series: [(название, цвет, [значения])]."""
-    vals = [v for _, _, ys in series for v in ys if v is not None]
-    if not vals:
-        return '<p class="muted">Данных для графика пока нет</p>'
-    lo, hi = min(vals), max(vals)
-    if zero:
-        lo, hi = min(lo, 0), max(hi, 0)
-    if hi - lo < 1e-12:
-        hi, lo = hi + 1, lo - 1
-    pad_l, pad_r, pad_t, pad_b = 58, 14, 10, 22
-
-    def num(v):
-        a = abs(v)
-        if a >= 1e6:
-            return f"{v / 1e6:.1f}M"
-        if a >= 1e3:
-            return f"{v / 1e3:.1f}k"
-        if a >= 100:
-            return f"{v:.0f}"
-        t = f"{v:.3f}".rstrip("0").rstrip(".")
-        return "0" if t in ("-0", "") else t
-    n = max(len(ys) for _, _, ys in series)
-    X = lambda i: pad_l + (w - pad_l - pad_r) * (i / max(n - 1, 1))  # noqa: E731
-    Y = lambda v: pad_t + (h - pad_t - pad_b) * (1 - (v - lo) / (hi - lo))  # noqa: E731
-    out = [f'<svg viewBox="0 0 {w} {h}" class="chart" role="img">']
-    for k in range(5):
-        v = lo + (hi - lo) * k / 4
-        y = Y(v)
-        out.append(f'<line x1="{pad_l}" x2="{w - pad_r}" y1="{y:.1f}" y2="{y:.1f}" class="grid"/>'
-                   f'<text x="{pad_l - 6}" y="{y + 4:.1f}" text-anchor="end" class="ax">{num(v)}{unit}</text>')
-    if zero and lo < 0 < hi:
-        out.append(f'<line x1="{pad_l}" x2="{w - pad_r}" y1="{Y(0):.1f}" y2="{Y(0):.1f}" class="zero"/>')
-    if xlabels:
-        for i in sorted({0, n // 2, n - 1}):
-            if 0 <= i < len(xlabels):
-                anchor = "start" if i == 0 else ("end" if i == n - 1 else "middle")
-                out.append(f'<text x="{X(i):.1f}" y="{h - 5}" text-anchor="{anchor}" class="ax">{escape(str(xlabels[i]))}</text>')
-    for name, color, ys in series:
-        pts = " ".join(f"{X(i):.1f},{Y(v):.1f}" for i, v in enumerate(ys) if v is not None)
-        out.append(f'<polyline points="{pts}" fill="none" style="stroke:{color}" stroke-width="2" stroke-linejoin="round"/>')
-        if ys and ys[-1] is not None:
-            out.append(f'<circle cx="{X(len(ys) - 1):.1f}" cy="{Y(ys[-1]):.1f}" r="3.5" style="fill:{color}"/>')
-    out.append("</svg>")
-    legend = "".join(f'<span class="lg"><i style="background:{c}"></i>{escape(nm)}</span>' for nm, c, _ in series)
-    return "".join(out) + f'<div class="legend">{legend}</div>'
-
-
-def render_nn(nn):
-    if not nn:
-        return ""
-    hist = nn["history"]
-    curve = nn["curve"]
-    pill = ('<span class="nnpill on">ПРИНИМАЕТ РЕШЕНИЯ</span>' if nn["active"]
-            else '<span class="nnpill off">УЧИТСЯ</span>')
-    if not nn["enabled"]:
-        pill += ' <span class="nnpill off">решения выключены (--no-nn)</span>'
-    om = nn.get("online") or {}
-    rg = nn.get("regime")
-    if nn.get("regime_hold"):
-        regime_txt = (f"сменился в {time.strftime('%H:%M', time.gmtime(nn['regime_start'] / 1000))} UTC — "
-                      f"итогов {nn.get('regime_n', 0)}/{nn.get('regime_need', 20)}")
-    elif rg:
-        regime_txt = f"стабильный (волат. ×{rg['vol_ratio']:.2f}, тренд {rg['er_now']:.2f})"
-    else:
-        regime_txt = "считаю…"
-    em = nn.get("eval_min", 60)
-    def pct(v, n):
-        return f'<b class="{"pos" if v > 0 else "neg"}">{v:+.3f}%</b>' if n else '<b class="muted">ещё нет итогов</b>'
-    kv = f"""<div class="kv">
-      <div><span>Состояние</span><b>{escape(nn['text'])}</b></div>
-      <div><span>Примеров за {nn.get('window_h', 4):g} ч</span><b>{nn['samples']:,}</b></div>
-      <div><span>Реальных сеток за сутки</span><b>{nn['real']}</b></div>
-      <div><span>Монет в учёбе</span><b>{nn.get('coins', 0)}</b></div>
-      <div><span>Ждут итога</span><b>{nn.get('pending', 0):,}</b></div>
-      <div><span>Онлайн {em:g} мин: выбор сети</span>{pct(om.get('sel_avg', 0), om.get('sel_n', 0))}</div>
-      <div><span>Онлайн {em:g} мин: обычные</span>{pct(om.get('base_avg', 0), om.get('n_dflt', om.get('n', 0)))}</div>
-      <div><span>Сделок сети в проверке</span><b>{om.get('sel_n', 0)} из {om.get('n', 0)}</b></div>
-      {f'<div><span>Ошибка на новых сетках</span><b>{nn["mae"]:.3f}%</b></div>' if nn.get("mae") is not None else ''}
-      <div><span>Режим рынка</span><b class="{'neg' if nn.get('regime_hold') else ''}">{regime_txt}</b></div>
-    </div>"""
-    prog = f'<p class="muted small">Сейчас: {escape(nn["progress"])}</p>' if nn["progress"] else ""
-    ch1 = svg_chart([("ошибка на обучении", "var(--acc)", [c["train"] for c in curve]),
-                     ("ошибка на проверке", "var(--warn)", [c["val"] for c in curve])],
-                    xlabels=[f"эп. {c['epoch']}" for c in curve])
-    labels = [time.strftime("%H:%M", time.gmtime(r["time"] / 1000)) for r in hist]
-    ch2 = svg_chart([("выбор сети по факту", "var(--pos)", [r["sel_avg"] for r in hist]),
-                     ("обычные настройки", "var(--muted)", [r["base_avg"] for r in hist])],
-                    xlabels=labels, unit="%", zero=True)
-    ch3 = svg_chart([("ошибка прогноза на ещё не виденных сетках", "var(--warn)", [r.get("mae") for r in hist])],
-                    xlabels=labels, unit="%")
-    ch4 = svg_chart([("примеров в памяти", "var(--acc)", [r["samples"] for r in hist])], xlabels=labels)
-    ch5 = svg_chart([("волатильность рынка (медиана по монетам)", "var(--acc)", [r.get("vol_ratio") for r in hist]),
-                     ("порог смены рынка", "var(--neg)", [nn.get("regime_vol", 1.7) if r.get("vol_ratio") is not None else None
-                                                          for r in hist])],
-                    xlabels=labels, unit="×")
-    preds = "".join(
-        f"<tr><td>{escape(x['symbol'])}</td><td>{'—' if x['pred'] is None else '%+.3f%%' % x['pred']}</td>"
-        f"<td>{'%+.3f%%' % x.get('pred_default', 0)}</td><td class=\"cfgcell\">{escape(x.get('cfg', ''))}</td>"
-        f"<td>×{x.get('size', 1):.2f}</td><td class=\"{'pos' if x['take'] else 'neg'}\">{'беру' if x['take'] else 'пропуск'}</td></tr>"
-        for x in nn["preds"]) or '<tr><td colspan="6" class="muted">Прогнозов ещё нет — дождись скана</td></tr>'
-    kinds = {"data": ("ДАННЫЕ", "k-data"), "train": ("ОБУЧЕНИЕ", "k-train"), "decide": ("РЕШЕНИЕ", "k-decide"),
-             "result": ("ИТОГ СЕТКИ", "k-result"), "plan": ("ПЛАН", "k-plan"), "warn": ("ВНИМАНИЕ", "k-warn")}
-    th = "".join(
-        f'<div class="th"><div class="th-h"><span class="tag {kinds.get(x["kind"], ("", ""))[1]}">'
-        f'{kinds.get(x["kind"], (x["kind"], ""))[0]}</span><b>{escape(x["title"])}</b>'
-        f'<span class="th-t">{time.strftime("%d.%m %H:%M:%S", time.gmtime(x["t"] / 1000))} UTC</span></div>'
-        + ("<ul>" + "".join(f"<li>{escape(l)}</li>" for l in x["lines"]) + "</ul>" if x["lines"] else "")
-        + "</div>" for x in nn.get("thoughts", [])) or '<p class="muted">Мыслей пока нет — нейросеть запускается</p>'
-    plan = "".join(f"<li>{escape(l)}</li>" for l in nn.get("plan", []))
-    imp = nn.get("importance") or []
-    mx = max([i["value"] for i in imp] + [1e-9])
-    imp_html = "".join(
-        f'<div class="imp"><span>{escape(i["name"])}</span><div class="bar"><i style="width:{max(0, i["value"]) / mx * 100:.0f}%"></i></div></div>'
-        for i in imp) or '<p class="muted">Появится после первого обучения</p>'
-    return f"""
-<div class="panel"><h2>Нейросеть {pill}</h2>{kv}{prog}
-  <p class="muted small">Учится на ходу: в памяти только последние {nn.get('window_h', 4):g} ч рынка. Каждую минуту — новые моменты
-  рынка, в каждом сеть сразу фиксирует свой выбор настроек; когда сетка отработает (20–{escape(str(nn.get('horizon', 90)))} мин),
-  итог идёт в обучение и в онлайн-проверку. Решения принимает, только если за последние {em:g} мин её выбор по факту в плюсе
-  и лучше обычных настроек. Реальные сетки на бирже учат её с весом ×3.</p>
-</div>
-<div class="charts">
-  <div class="panel"><h2>Онлайн-проверка за {em:g} мин: выбор сети vs обычные</h2>{ch2}</div>
-  <div class="panel"><h2>Ошибка прогноза на новых сетках</h2>{ch3}</div>
-  <div class="panel"><h2>Полное переобучение: ошибка по эпохам</h2>{ch1}</div>
-  <div class="panel"><h2>Память нейросети</h2>{ch4}</div>
-  <div class="panel"><h2>Режим рынка: волатильность 15 мин к прошлому часу</h2>{ch5}</div>
-  <div class="panel"><h2>План нейросети</h2><ul class="plan">{plan}</ul>
-    <h2 style="margin-top:14px">На что она опирается</h2>{imp_html}</div>
-  <div class="panel" style="grid-column:1/-1"><h2>Прогнозы по текущим кандидатам</h2>
-    <div class="scroll"><table><tr><th>Монета</th><th>С настройками сети</th><th>С обычными</th><th>Настройки сети</th><th>Маржа</th><th>Решение</th></tr>{preds}</table></div></div>
-</div>
-<div class="panel"><h2>Мысли нейросети (новое сверху)</h2><div class="thoughts">{th}</div></div>"""
 
 
 def _fmt(v, nd=4):
@@ -241,22 +146,8 @@ def render():
           <div><span>Работает</span><b>{(time.time() - g['started']) / 60:.0f} мин</b></div>
           {f'<div><span>Закрываю лимитками</span><b class="neg">{escape(g["closing"])}</b></div>' if g.get('closing') else ''}
         </div>"""
-        if g.get("cfg"):
-            grid_html += f'<p class="muted small">Настройки от нейросети: {escape(g["cfg"])}</p>'
-        lv = g.get("nn_live")
-        if lv:
-            grid_html += (f'<p class="muted small">Нейросеть ведёт сетку: дальше жду {lv["current"]:+.3f}% объёма с текущими '
-                          f'настройками, {lv["best"]:+.3f}% с лучшими'
-                          + (f' — минус {lv["bad"]} мин подряд, закрою досрочно на 3-й' if lv["bad"] else '') + '</p>')
     else:
-        grid_html = '<p class="muted">Сейчас сетки нет — бот ищет монету.</p>'
-
-    rows = "".join(
-        f"<tr><td>{escape(c['symbol'])}</td><td>{c['vol1m']:.2f}%</td><td>{c['atr']:.2f}%</td>"
-        f"<td>{c['er']:.2f}</td><td>{c['score']:.2f}</td>"
-        f"<td>{'—' if c.get('pred') is None else '%+.3f%%' % c['pred']}</td></tr>"
-        for c in s["scan"]["top"]
-    ) or '<tr><td colspan="6" class="muted">Скан ещё не прошёл</td></tr>'
+        grid_html = '<p class="muted">Сітки немає. Впиши монету, задай параметри й натисни «Старт».</p>'
 
     hist = "".join(
         f"<tr><td>{escape(h['time'])}</td><td>{escape(h['symbol'])}</td><td>{h['fills']}</td>"
@@ -266,26 +157,29 @@ def render():
 
     err = f'<div class="err">{escape(s["error"])}</div>' if s["error"] else ""
     logs = escape("\n".join(reversed(s["logs"])))
-    scan_t = time.strftime("%H:%M:%S UTC", time.gmtime(s["scan"]["time"])) if s["scan"]["time"] else "—"
     live = "РЕАЛЬНЫЙ" in str(s["mode"])
     paused = s["paused"]
     key_input = ('<input name="key" type="password" placeholder="ключ управления" autocomplete="current-password">'
                  if CONTROL_KEY else "")
     msg = f'<span class="cmsg">{escape(s["control_msg"])}</span>' if s["control_msg"] else ""
+    pv = s.get("params") or PARAMS
+    fields = "".join(
+        f'<label class="pf"><span>{escape(t)}</span><input data-p name="{k}" value="{pv.get(k, d)}" inputmode="decimal" '
+        f'autocomplete="off"></label>' for k, (d, _lo, _hi, t) in PARAM_SPEC.items())
     controls = f"""
 <form class="ctrl" method="post">{key_input}
   <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>Старт</button>
   <button formaction="/api/stop" class="stop" {'disabled' if paused else ''}>Стоп</button>
-  <span class="cstate {'off' if paused else 'on'}">{'На паузе' if paused else 'Торгует'}</span>{msg}
+  <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'Сітка працює'}</span>{msg}
 </form>
-<form class="ctrl" method="post" style="margin-top:10px">{'<input type="hidden" name="key">' if CONTROL_KEY else ''}
-  <input name="symbol" placeholder="монета, напр. AKE" value="{escape(s.get('manual_symbol') or '')}" autocomplete="off">
-  <button formaction="/api/symbol" class="start">Торговать её</button>
-  <button formaction="/api/symbol?auto=1" class="stop">Сканер</button>
-  <span class="cstate on">{('Монета: ' + escape(s['manual_symbol'])) if s.get('manual_symbol') else 'Монету выбирает сканер'}</span>
+<form class="ctrl pform" method="post" style="margin-top:10px">{'<input type="hidden" name="key">' if CONTROL_KEY else ''}
+  <label class="pf"><span>Монета</span><input data-p name="symbol" placeholder="напр. AKE" value="{escape(s.get('manual_symbol') or '')}" autocomplete="off"></label>
+  {fields}
+  <button formaction="/api/params" class="start">Зберегти</button>
 </form>
-<p class="muted small">«Стоп» снимает ордера, закрывает позицию лимитками с догоном и ставит бота на паузу. «Старт» снова ищет монету и ставит сетку.
-Впиши монету и нажми «Торговать её» — бот закроет текущую сетку и будет ставить сетки только на неё (фильтры сканера не применяются). «Сканер» — снова выбирать самую волатильную самому.</p>"""
+<p class="muted small">Повністю ручний режим: монету й параметри задаєш сам. «Старт» ставить одну сітку на вибрану монету навколо поточної ціни.
+Автопошуку монет немає. «Стоп» знімає ордери й закриває позицію лімітками. Після стопу по збитку бот теж лишається на паузі.
+Зміни параметрів застосовуються до наступного «Старту». Трейлінг: позиція в плюсі ≥ порога, відкат від піку → позиція закривається лімітками, сітка ставиться знову.</p>"""
 
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -293,6 +187,7 @@ def render():
 <style>
 :root{{--bg:#0e1412;--panel:#151d1a;--fg:#e2eae6;--muted:#8a9a93;--line:#24302b;--acc:#34c79c;--pos:#3fcf8e;--neg:#ef6b62;--warn:#e5a83b}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;padding:16px}}
+.pform{{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}}.pf{{display:flex;flex-direction:column;font-size:11px;color:var(--muted);gap:3px}}.pf input{{width:110px}}
 .wrap{{max-width:1000px;margin:0 auto;display:grid;gap:14px}}
 h1{{margin:0;font-size:20px}}h2{{margin:0 0 10px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}}
 .top{{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between}}
@@ -344,12 +239,8 @@ pre{{margin:0;max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,mo
   <div><span>Маржа / плечо</span><b>{_fmt(s['budget'])} $ × {_fmt(s['leverage'])}</b></div>
   <div><span>Работает</span><b>{s['uptime_min']} мин</b></div>
   <div><span>PnL за сутки (UTC)</span><b>{_fmt(s.get('day_pnl'), 2)} $</b></div>
-  <div><span>Управление</span><b>{escape(str(s.get('ai_limits') or ''))}</b></div>
 </div></div>
 <div class="panel"><h2>Текущая сетка</h2>{grid_html}</div>
-<div class="panel"><h2>Последний скан · {scan_t} · проверено {s['scan']['checked']}, подошло {s['scan']['passed']}</h2>
-<div class="scroll"><table><tr><th>Монета</th><th>1m размах</th><th>ATR</th><th>ER</th><th>Score</th><th>Прогноз сети</th></tr>{rows}</table></div></div>
-{render_nn(s.get("nn"))}
 <div class="panel"><h2>Закрытые сетки</h2>
 <div class="scroll"><table><tr><th>Время</th><th>Монета</th><th>Исполн.</th><th>Прибыль ≈</th><th>Причина</th></tr>{hist}</table></div></div>
 <div class="panel"><h2>Лог (новое сверху)</h2><pre>{logs}</pre></div>
@@ -360,7 +251,7 @@ pre{{margin:0;max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,mo
 // что сейчас читаешь (прокрутка страницы, лога и мыслей не прыгает). Пока выделен текст — не обновляем.
 let paused = false;
 const keyIn = () => document.querySelector('input[name=key]:not([type=hidden])');
-const symIn = () => document.querySelector('input[name=symbol]');
+const pIns = () => [...document.querySelectorAll('input[data-p]')];
 try {{ const k = keyIn(); if (k) k.value = localStorage.getItem('ctrlKey') || ''; }} catch (e) {{}}
 document.addEventListener('submit', e => {{
   const k = keyIn();
@@ -418,12 +309,12 @@ async function refresh() {{
   const ap = panels.find(p => p.getBoundingClientRect().bottom > 0);
   const aKey = ap ? pkey(ap) : null, aTop = ap ? ap.getBoundingClientRect().top : 0, aIdx = panels.indexOf(ap);
   const keyVal = k ? k.value : '';
-  const si = symIn(), symVal = si ? si.value : null, symDirty = si && si.value !== si.defaultValue;
+  const dirty = {{}};
+  pIns().forEach(i => {{ if (i.value !== i.defaultValue) dirty[i.name] = i.value; }});
   cur.innerHTML = nxt.innerHTML;
   const k2 = keyIn();
   if (k2) k2.value = keyVal;
-  const si2 = symIn();
-  if (si2 && symDirty) si2.value = symVal;
+  pIns().forEach(i => {{ if (i.name in dirty) i.value = dirty[i.name]; }});
   [...cur.querySelectorAll(SCROLLS)].forEach((el, i) => {{ if (old[i]) restore(el, old[i]); }});
   if (ap) {{
     const np = [...cur.children].find(p => pkey(p) === aKey) || cur.children[aIdx];
@@ -463,15 +354,16 @@ class Handler(BaseHTTPRequestHandler):
                 CONTROL["paused"] = True
                 CONTROL["msg"] = "Остановка: снимаю ордера и закрываю позицию…"
                 logging.getLogger("grid").info("СТОП со страницы")
-        elif self.path.startswith("/api/symbol"):
-            raw = "" if "auto=1" in self.path else (form.get("symbol") or [""])[0]
+        elif self.path.startswith("/api/params"):
+            raw = (form.get("symbol") or [""])[0]
             sym = "".join(ch for ch in raw.upper() if ch.isalnum())
             if sym and not sym.endswith("USDT"):
                 sym += "USDT"
             if sym != CONTROL["symbol"]:
                 set_symbol(sym)
-                CONTROL["msg"] = f"Монета: {sym}" if sym else "Монету снова выбирает сканер"
-                logging.getLogger("grid").info("Монета со страницы: %s", sym or "сканер")
+            set_params(form)
+            CONTROL["msg"] = "Збережено: " + (sym or "монету не вибрано")
+            logging.getLogger("grid").info("Параметри зі сторінки: %s %s", sym or "—", PARAMS)
         elif self.path.startswith("/api/start"):
             if CONTROL["paused"]:
                 CONTROL["paused"] = False

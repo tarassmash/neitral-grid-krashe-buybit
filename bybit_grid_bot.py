@@ -42,14 +42,13 @@ import shlex
 import signal
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 
 from pybit.unified_trading import HTTP
 
 import status_web as web
 
-BRAIN = None   # в этом боте нейросети нет
+BRAIN = None
 
 log = logging.getLogger("grid")
 CAT = "linear"
@@ -154,83 +153,6 @@ def klines(s, sym, n):
     return list(reversed(r["result"]["list"]))
 
 
-def scan(s, inst, a):
-    tick = api(s.get_tickers, category=CAT)["result"]["list"]
-    syms = [t["symbol"] for t in tick
-            if t["symbol"] in inst and float(t.get("turnover24h") or 0) >= a.min_vol]
-
-    def one(sym):
-        try:
-            kl = klines(s, sym, a.window + 1)
-            m = analyze(kl, a)
-        except Exception:  # noqa: BLE001
-            return None
-        if m:
-            m["symbol"] = sym
-        return m
-
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        res = [r for r in ex.map(one, syms) if r]
-    # когда нейросеть решает, сканер пропускает больше монет — выбирает и отсеивает уже она
-    relax = bool(BRAIN and a.nn and BRAIN.active)
-    max_er = a.nn_scan_max_er if relax else a.max_er
-    min_1m = a.min_1m * a.nn_scan_relax if relax else a.min_1m
-    res = [r for r in res if r["er"] <= max_er and r["turnover"] >= a.min_vol_win and r["vol1m"] >= min_1m
-           and r["atr"] >= a.min_atr]
-    res.sort(key=lambda r: r["score"], reverse=True)
-    res = apply_brain(res, a)
-    log.info("Скан: %d пар по объёму, %d прошли фильтры", len(syms), len(res))
-    web.update(scan={"time": time.time(), "checked": len(syms), "passed": len(res),
-                     "top": [{**{k: r[k] for k in ("symbol", "vol1m", "atr", "er", "score")},
-                              "pred": r["nn"]["pred"], "levels": r["grids"]} for r in res[:10]]})
-    for r in res[:5]:
-        log.info("  %-14s 1m=%.2f%% ATR=%.2f%% ER=%.2f score=%.2f",
-                 r["symbol"], r["vol1m"], r["atr"], r["er"], r["score"])
-    return res
-
-
-def apply_brain(res, a):
-    """Нейросеть оценивает каждую монету и все комбинации настроек сетки (шаг, ширина, геометрия, лот,
-    сдвиг, стоп, время) и предлагает маржу. Активна (прошла проверку) — бот ставит её настройки и пропускает
-    монеты с ожидаемым минусом. Не активна — бот торгует обычными настройками, а сеть учится и пишет оценки."""
-    if not BRAIN:
-        return res
-    out, decided = [], []
-    BRAIN.focus = [c["symbol"] for c in res]      # монеты сканера — учится на них в первую очередь
-    use = a.nn and BRAIN.active
-    only_ai = getattr(a, "ai", False)
-    for c in res:
-        r = BRAIN.evaluate(c)
-        if not r:
-            continue
-        cfg, levels, pred, feats = r["best"]
-        dcfg, dlevels, dpred, dfeats = r["default"]
-        if use:
-            take = pred is not None and pred > a.nn_min_edge
-            c["cfg"], c["grids"], c["size"] = cfg, levels, r["size"]
-            c["nn"] = {"pred": pred, "feats": feats, "levels": levels, "cfg": cfg}
-            c["nn_fallback"] = {"pred": dpred, "feats": dfeats, "levels": dlevels, "cfg": dcfg}
-        else:
-            take = not only_ai          # «только AI»: пока сеть не решает — сеток нет
-            c["nn"] = {"pred": dpred, "feats": dfeats, "levels": dlevels, "cfg": None}
-        decided.append({"symbol": c["symbol"], "pred": pred, "pred_default": dpred if dpred is not None else 0.0,
-                        "levels": levels, "cfg": cfg, "feats": feats, "take": take, "size": r["size"]})
-        if take:
-            out.append(c)
-    if use:
-        out.sort(key=lambda c: c["nn"]["pred"], reverse=True)
-    decided.sort(key=lambda x: x["pred"] if x["pred"] is not None else -99, reverse=True)
-    BRAIN.preds = [{"symbol": d["symbol"], "pred": d["pred"], "pred_default": d["pred_default"], "levels": d["levels"],
-                    "cfg": nn.cfg_short(d["cfg"]), "size": d["size"], "take": d["take"]} for d in decided]
-    try:
-        BRAIN.log_decisions(decided, use)
-    except Exception as e:  # noqa: BLE001
-        log.warning("Нейросеть: объяснение не получилось: %s", e)
-    return out
-
-
-# ---------------------------------------------------------------- grid
-
 def positions(s, sym):
     """Все открытые ноги позиции: [(сторона, размер, positionIdx)]. В Hedge их может быть две."""
     r = api(s.get_positions, category=CAT, symbol=sym)
@@ -299,44 +221,6 @@ def chase_flat(s, sym, ins, a, timeout):
         else:
             time.sleep(0.3)
     return position(s, sym)[1] <= 0
-
-
-def brain_watch(s, a, grid):
-    """Раз в минуту нейросеть переоценивает работающую сетку по текущему рынку.
-    Если она решает и N минут подряд ждёт дальше минус — сетка закрывается досрочно (лимитками с догоном)."""
-    BRAIN.watch = grid.sym                        # учится и на этой монете
-    try:
-        kl = klines(s, grid.sym, a.window + 1)
-        r = BRAIN.reassess(kl, grid.cfg)
-    except Exception as e:  # noqa: BLE001
-        log.warning("Нейросеть: переоценка %s: %s", grid.sym, e)
-        return None
-    if not r:
-        return None
-    grid.nn_live = r
-    if not (a.nn and BRAIN.active):
-        grid.nn_bad = 0
-        return None
-    grid.nn_bad = grid.nn_bad + 1 if r["best"] < -a.nn_exit_edge else 0
-    age = (time.time() - grid.t0) / 60
-    if grid.nn_bad >= a.nn_exit_confirm and age >= a.nn_exit_min_age:
-        BRAIN.think("decide", f"{grid.sym}: закрываю сетку досрочно",
-                    [f"{a.nn_exit_confirm} мин подряд жду дальше минус: даже лучшие настройки дают {r['best']:+.3f}% объёма, "
-                     f"текущие — {r['current']:+.3f}%",
-                     f"Сетка живёт {age:.0f} мин, сейчас PnL≈{grid.pnl():+.2f}$ — выхожу, пока не стало хуже",
-                     "Почему: " + "; ".join(f"{nn.FEATURE_RU[k]} = {v:.3g} {'тянет вверх' if d > 0 else 'тянет вниз'} {d:+.3f}%"
-                                           for k, d, v in r["why"])])
-        return f"нейросеть: дальше жду минус ({r['best']:+.3f}%)"
-    return None
-
-
-def cfg_text(cfg, levels, budget, a):
-    """Настройки сетки от нейросети — коротко, для лога и страницы."""
-    return (f"{'геометрическая' if cfg.get('geo') else 'обычная'}, {levels} ур., ширина ×{cfg.get('wmult', 1):g}, "
-            f"лот {'равный' if cfg.get('lotk', 1) == 1 else '×%g от цены' % cfg['lotk']}, "
-            f"сдвиг через {cfg.get('shift', a.shift_steps):g} шаг., стоп {cfg.get('stop', a.max_loss / a.leverage):g}% объёма, "
-            f"тейк {('%g%% объёма' % cfg['tp']) if cfg.get('tp') else 'нет'}, "
-            f"держу {cfg.get('hold', a.max_minutes):g} мин, маржа {budget:.2f}$")
 
 
 class Grid:
@@ -509,9 +393,7 @@ class Grid:
             "step_pct": self.step_price / ((self.lower + self.upper) / 2) * 100, "qty": str(self.qty),
             "open_orders": len(self.live), "fills": self.fills, "profit": self.pnl(),
             "net": (f"L {self.long:g} / S {self.short:g}" if self.hedge else self.net), "shifts": self.shifts, "started": self.t0, "closing": self.closing,
-            "budget": self.budget, "cfg": cfg_text(self.cfg, self.n, self.budget, self.a) if self.cfg else "",
-            "nn_live": ({"best": self.nn_live["best"], "current": self.nn_live["current"], "bad": self.nn_bad}
-                        if self.nn_live else None)})
+            "budget": self.budget})
 
     # --- ордера
     def order_qty(self, i):
@@ -658,8 +540,7 @@ class Grid:
             log.info("%s: режим позиций %s", self.sym, "Hedge" if self.hedge else "One-Way")
         self.layout(price)
         log.info("СЕТКА %s: %s … %s, уровней %d, шаг %.3f%%, лот ~%s, маржа %.2f$, плечо %sx%s",
-                 self.sym, self.lower, self.upper, self.n, self.step_price / price * 100, self.qty, self.budget, self.lev,
-                 (" | " + cfg_text(self.cfg, self.n, self.budget, self.a)) if self.cfg else "")
+                 self.sym, self.lower, self.upper, self.n, self.step_price / price * 100, self.qty, self.budget, self.lev, "")
         if self.a.dry:
             for i, (side, idx) in sorted(self.want.items()):
                 log.info("  [dry] %s %s @ %s", side, self.order_qty(i), self.levels[i])
@@ -839,52 +720,6 @@ def day_pnl(add=None):
     return d["pnl"]
 
 
-def cap_size(s, a, c):
-    """Лимит маржи: не больше --ai-max-bal-pct %% свободного баланса. Уменьшает c["size"].
-    DEPOSIT_PCT > 0: маржа сетки = ровно X %% свободного баланса (вместо --budget)."""
-    if a.deposit_pct > 0 and not a.dry:
-        try:
-            free = available(s)
-        except Exception as e:  # noqa: BLE001
-            log.warning("Свободный баланс не получен (%s) — сетку пока не ставлю", e)
-            return {**c, "size": 0.0}
-        margin = free * a.deposit_pct / 100
-        log.info("%s: маржа %.2f$ (%g%% свободных %.2f$)", c["symbol"], margin, a.deposit_pct, free)
-        web.update(budget=round(margin, 2))
-        return {**c, "size": margin / a.budget}
-    if a.ai_max_bal_pct <= 0 or a.dry:
-        return c
-    try:
-        free = available(s)
-    except Exception as e:  # noqa: BLE001
-        log.warning("Свободный баланс не получен (%s) — лимит маржи не проверен", e)
-        return c
-    lim = free * a.ai_max_bal_pct / 100
-    want = a.budget * float(c.get("size", 1.0))
-    if want > lim:
-        log.info("%s: маржа %.2f$ > лимита %.2f$ (%g%% свободных %.2f$) — уменьшаю",
-                 c["symbol"], want, lim, a.ai_max_bal_pct, free)
-        c = {**c, "size": max(0.0, lim / a.budget)}
-    return c
-
-
-def entry_max_vol(a):
-    return a.nn_regime_vol if a.entry_max_vol is None else a.entry_max_vol
-
-
-def market_too_hot(a):
-    """Волатильность рынка (медиана по монетам, 15 мин к прошлому часу), если она выше порога, иначе 0.
-    Режим считает нейросеть раз в минуту; устаревшему (старше 5 мин) или ещё не посчитанному не верим."""
-    lim = entry_max_vol(a)
-    if lim <= 0 or BRAIN is None:
-        return 0
-    r, t = getattr(BRAIN, "regime", None), getattr(BRAIN, "regime_t", 0)
-    if not r or time.time() * 1000 - t > 5 * 60_000:
-        return 0
-    vr = r.get("vol_ratio") or 0
-    return vr if vr >= lim else 0
-
-
 def pause_wait(sec):
     """Ждать sec секунд, но выйти сразу, если нажали «Стоп»."""
     end = time.time() + sec
@@ -900,110 +735,46 @@ def wait_forever(msg):
         time.sleep(3600)
 
 
+def params_ns(base):
+    """Параметры из страницы поверх настроек по умолчанию."""
+    ns = argparse.Namespace(**vars(base))
+    pr = web.PARAMS
+    ns.max_levels = int(pr["levels"])
+    ns.pos_tp = float(pr["pos_tp"])
+    ns.trail_pull = float(pr["trail_pull"])
+    ns.max_loss = float(pr["max_loss"])
+    ns.lotk = float(pr["lotk"])
+    ns.deposit_pct = float(pr["deposit_pct"])
+    ns.width_pct = float(pr["width_pct"])
+    ns.budget = 1.0                      # маржа сетки задаётся ниже через size (в $)
+    return ns
+
+
 def main():
-    p = argparse.ArgumentParser(description="Bybit volatility scanner + neutral grid bot")
+    p = argparse.ArgumentParser(description="Bybit: ручная сетка с трейлингом")
     p.add_argument("--testnet", action="store_true", help="учебный счёт (по умолчанию реальный)")
-    p.add_argument("--live", action="store_true", help="оставлено для совместимости: реальный счёт и так по умолчанию")
     p.add_argument("--dry", action="store_true", help="без ордеров, только показать план")
-    p.add_argument("--budget", type=float, default=50, help="маржа на одну сетку, USDT")
-    p.add_argument("--leverage", type=float, default=3)
-    p.add_argument("--max-levels", type=int, default=8, help="макс. уровней сетки (≤40)")
-    p.add_argument("--max-loss", type=float, default=25, help="стоп: убыток в %% от маржи (0 = выкл)")
-    p.add_argument("--tp-usdt", type=float, default=0, help="закрыть при прибыли ≥ X$ (0 = выкл)")
-    p.add_argument("--lotk", type=float, default=1.15,
-                   help="лот растёт в X раз на каждый уровень от цены: дальние покупки/продажи крупнее (1 = равные)")
-    p.add_argument("--pos-tp", type=float, default=0.5,
-                   help="трейлинг включается, когда набранная позиция в плюсе на X%% от объёма (0 = выкл)")
-    p.add_argument("--trail-pull", type=float, default=0.25,
-                   help="трейлинг: закрыть позицию, когда прибыль откатилась от пика на X %% объёма")
-    p.add_argument("--pos-tp-levels", type=float, default=2,
-                   help="…если позиция не меньше N уровней (меньшую закрывают обычные встречные ордера)")
-    p.add_argument("--max-minutes", type=float, default=60, help="макс. жизнь сетки, мин")
-    p.add_argument("--exit-er", type=float, default=0, help="закрыть, если ER выше (тренд); 0 = выкл")
+    p.add_argument("--max-minutes", type=float, default=1e9, help="макс. жизнь сетки, мин (по умолчанию без лимита)")
+    p.add_argument("--pos-tp-levels", type=float, default=2, help="трейлинг: позиция не меньше N уровней")
     p.add_argument("--poll", type=float, default=1, help="опрос ордеров, сек")
-    # сетка идёт за ценой
     p.add_argument("--shift-steps", type=float, default=1, help="сдвиг, когда цена дальше края на N шагов")
-    p.add_argument("--shift-sec", type=float, default=0, help="сколько сек цена должна быть за краем до сдвига")
-    # закрытие только лимитками с догоном
+    p.add_argument("--shift-sec", type=float, default=0)
     p.add_argument("--chase-sec", type=float, default=1.5, help="сколько ждать мейкер-лимитку перед перестановкой")
     p.add_argument("--chase-tries", type=int, default=5, help="мейкер-попыток, потом быстрая лимитка через спред")
     p.add_argument("--chase-slip", type=int, default=5, help="быстрая лимитка: макс. тиков за лучшей ценой")
     p.add_argument("--close-timeout", type=float, default=120, help="сек на одну серию догона")
-    p.add_argument("--cooldown", type=float, default=30, help="пауза для пары после закрытия, мин")
-    # сканер
-    p.add_argument("--window", type=int, default=15, help="окно, 1m свечей")
-    p.add_argument("--min-vol", type=float, default=10e6, help="мин. оборот 24ч, USDT")
-    p.add_argument("--min-vol-win", type=float, default=300e3, help="мин. оборот за окно, USDT")
-    p.add_argument("--min-1m", type=float, default=0.5, help="мин. размах за минуту, %%")
-    p.add_argument("--max-er", type=float, default=0.5)
-    p.add_argument("--min-atr", type=float, default=0, help="мин. средний размах 1m свечи за окно, %% (0 = выкл)")
-    p.add_argument("--fee", type=float, default=0.055, help="комиссия, %% (taker Bybit 0.055)")
-    p.add_argument("--pad", type=float, default=0.3, help="запас к границам, %%")
-    p.add_argument("--keep-on-exit", action="store_true", help="Ctrl+C не закрывает сетку")
+    p.add_argument("--fee", type=float, default=0.055, help="комиссия, %%")
+    p.add_argument("--pad", type=float, default=0.3)
+    p.add_argument("--window", type=int, default=15)
+    p.add_argument("--exit-er", type=float, default=0)
+    p.add_argument("--tp-usdt", type=float, default=0)
     p.add_argument("--term-timeout", type=float, default=25, help="сек на догон при остановке сервиса")
-    # нейросеть
-    p.add_argument("--no-nn", dest="nn", action="store_false", help="не давать нейросети принимать решения (учится всё равно)")
-    p.add_argument("--ai", action="store_true", default=os.getenv("AI_CONTROL", "") == "1",
-                   help="только нейросеть: сетки открывает только она, без обычных настроек (перекрывает --no-nn); "
-                        "то же — переменная AI_CONTROL=1")
-    p.add_argument("--nn-ensemble", type=int, default=3, help="сколько сетей в ансамбле (1 = одна, как раньше)")
-    p.add_argument("--nn-risk", type=float, default=1.0,
-                   help="осторожность выбора: прогноз минус X × разброс между сетями (0 = просто среднее)")
-    p.add_argument("--ai-max-bal-pct", type=float, default=40,
-                   help="лимит: маржа одной сетки не больше X %% свободного баланса счёта (0 = выкл)")
-    p.add_argument("--ai-day-loss", type=float, default=10,
-                   help="лимит: убыток закрытых сеток за сутки (UTC) ≥ X$ — новые сетки до конца суток не открываю (0 = выкл)")
-    p.add_argument("--nn-min-edge", type=float, default=0.02, help="брать сетку, если прогноз выше X %% от объёма")
-    p.add_argument("--nn-symbols", type=int, default=40, help="монет для учёбы (сначала из сканера, потом ликвидные)")
-    p.add_argument("--nn-window-hours", type=float, default=4, help="память: только последние N часов рынка")
-    p.add_argument("--nn-stride", type=int, default=1, help="новый момент рынка каждые N минут")
-    p.add_argument("--nn-half-life-min", type=float, default=60, help="через сколько минут вес примера вдвое меньше")
-    p.add_argument("--nn-full-every", type=float, default=30, help="полное переобучение раз в N минут")
-    p.add_argument("--nn-online-epochs", type=int, default=2, help="проходов при дообучении каждую минуту")
-    p.add_argument("--nn-online-lr", type=float, default=1e-3)
-    p.add_argument("--nn-eval-min", type=float, default=60, help="онлайн-проверка за последние N минут")
-    p.add_argument("--nn-eval-min-n", type=int, default=20, help="минимум сделок в онлайн-проверке для решения")
-    p.add_argument("--nn-max-hold", type=int, default=90, help="самая долгая сетка, которую может выбрать сеть, мин")
-    p.add_argument("--nn-scan-relax", type=float, default=0.5,
-                   help="когда сеть решает: мин. размах за минуту = --min-1m × X (сеть сама отсеет лишнее)")
-    p.add_argument("--nn-scan-max-er", type=float, default=0.9, help="когда сеть решает: макс. трендовость для скана")
-    p.add_argument("--nn-exit-edge", type=float, default=0.05,
-                   help="сеть закрывает работающую сетку, если дальше ждёт минус больше X %% объёма")
-    p.add_argument("--nn-exit-confirm", type=int, default=3, help="…столько минут подряд")
-    p.add_argument("--nn-exit-min-age", type=float, default=5, help="…и сетка живёт не меньше N минут")
-    p.add_argument("--nn-regime-vol", type=float, default=1.7,
-                   help="смена рынка: волатильность за 15 мин к прошлому часу больше ×X (или меньше 1/X)")
-    p.add_argument("--entry-max-vol", type=float, default=None,
-                   help="не открывать новую сетку, пока волатильность рынка (15 мин к часу) ≥ ×X; "
-                        "по умолчанию = --nn-regime-vol, 0 — выключить")
-    p.add_argument("--nn-regime-er", type=float, default=0.3, help="смена рынка: трендовость за 30 мин изменилась на X")
-    p.add_argument("--nn-regime-confirm", type=int, default=3, help="сигнал смены рынка должен держаться N минут")
-    p.add_argument("--nn-regime-min-n", type=int, default=20, help="итогов в новом режиме, чтобы сеть снова решала")
-    p.add_argument("--nn-regime-max", type=float, default=120, help="максимум минут паузы после смены рынка")
-    p.add_argument("--nn-regime-boost", type=float, default=3, help="вес примеров нового режима")
-    p.add_argument("--nn-summary-min", type=float, default=10, help="сводка «учусь на ходу» в мыслях раз в N минут")
-    p.add_argument("--nn-epochs", type=int, default=60, help="проходов при полном переобучении (с ранней остановкой)")
-    p.add_argument("--nn-max-samples", type=int, default=150000)
-    p.add_argument("--nn-configs", type=int, default=3, help="случайных комбинаций настроек на каждое учебное окно")
-    p.add_argument("--nn-size-min", type=float, default=0.25, help="маржа от нейросети: не меньше X × --budget")
-    p.add_argument("--nn-size-max", type=float, default=2.0, help="маржа от нейросети: не больше X × --budget")
-    p.add_argument("--nn-size-ref", type=float, default=0.1, help="прогноз (%% объёма), при котором маржа = --budget")
-    p.add_argument("--nn-path", default=os.getenv("NN_PATH") or ("/data/nn" if os.path.isdir("/data") else "data/nn"))
-    # На Railway параметры удобно задавать переменной BOT_ARGS, например:
-    #   BOT_ARGS=--budget 30 --leverage 3 --tp-usdt 1
+    p.add_argument("--keep-on-exit", action="store_true", help="Ctrl+C не закрывает сетку")
     argv = sys.argv[1:] or normalize_args(os.getenv("BOT_ARGS", ""), p)
-    a, unknown = p.parse_known_args(argv)
-    a.max_levels = max(2, min(40, a.max_levels))
-    a.ai = a.nn = False       # нейросети в этом боте нет
-    # DEPOSIT_PCT=90: монеты берёт сканер (нейросеть только учится), маржа сетки — X % свободного баланса
-    a.deposit_pct = min(95.0, max(0.0, float(os.getenv("DEPOSIT_PCT") or 90)))
-    if a.deposit_pct > 0:
-        a.ai = a.nn = False
-    # FIXED_STEP_PCT=1 (по умолчанию): плечо 3x, по 2 лимитки с каждой стороны, между ними 1%; 0 — выключить
-    if os.getenv("AI_DAY_LOSS") not in (None, ""):      # AI_DAY_LOSS=0 — снять дневной лимит убытка
-        a.ai_day_loss = float(os.getenv("AI_DAY_LOSS"))
-    a.fixed_step = max(0.0, float(os.getenv("FIXED_STEP_PCT") or 0))
-    a.leverage = 3.0          # плечо всегда 3x
+    base, unknown = p.parse_known_args(argv)
+    base.leverage = 3.0                  # плечо всегда 3x
+    base.fixed_step = 0
+    base.nn = base.ai = False
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
                         stream=sys.stdout, force=True)
@@ -1011,158 +782,87 @@ def main():
     web.start()
     if unknown:
         log.warning("BOT_ARGS: не понял и пропускаю: %s", " ".join(unknown))
-
     if os.getenv("BYBIT_ENV", "").lower() == "testnet":
-        a.testnet = True
-    live = not a.testnet
-    web.update(mode=("РЕАЛЬНЫЙ СЧЁТ" if live else "TESTNET") + (" · dry-run" if a.dry else ""),
-               budget=a.budget, leverage=a.leverage, state="проверка доступа")
+        base.testnet = True
+    live = not base.testnet
+    web.update(mode=("РЕАЛЬНЫЙ СЧЁТ" if live else "TESTNET") + (" · dry-run" if base.dry else ""),
+               leverage=base.leverage, state="проверка доступа")
 
     key, sec = os.getenv("BYBIT_API_KEY"), os.getenv("BYBIT_API_SECRET")
-    if not a.dry and not (key and sec):
+    if not base.dry and not (key and sec):
         wait_forever("Нет ключей: добавь в Railway → Variables переменные BYBIT_API_KEY и BYBIT_API_SECRET")
 
-    # Railway при редеплое/остановке шлёт SIGTERM -> закрываем сетку как по Ctrl+C
     def _term(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _term)
 
     s = HTTP(testnet=not live, api_key=key, api_secret=sec)
-    log.info("Режим: %s%s | маржа на сетку %s$, плечо %sx", "РЕАЛЬНЫЙ СЧЁТ" if live else "TESTNET",
-             " (dry-run)" if a.dry else "", a.budget, a.leverage)
-    log.info("Нейросеть: решения %s%s | ансамбль %d сетей, осторожность %g | лимиты: маржа ≤ %g%% свободного баланса, "
-             "убыток за сутки ≤ %g$", "ВКЛ" if a.nn else "выкл", " (AI_CONTROL)" if a.ai else "",
-             a.nn_ensemble, a.nn_risk, a.ai_max_bal_pct, a.ai_day_loss)
-    web.update(ai_limits=("только нейросеть (AI_CONTROL)" if a.ai else "нейросеть" if a.nn else "сканер, обычные настройки")
-               + (f" · маржа {a.deposit_pct:g}% свободного" if a.deposit_pct > 0
-                  else f" · маржа ≤ {a.ai_max_bal_pct:g}% свободного")
-               + f" · стоп-день −{a.ai_day_loss:g}$")
-    day_pnl()
-    err = check_access(s, a)
+    log.info("Режим: %s%s | плечо %sx | ручное управление", "РЕАЛЬНЫЙ СЧЁТ" if live else "TESTNET",
+             " (dry-run)" if base.dry else "", base.leverage)
+    err = check_access(s, base)
     if err:
         wait_forever(err)
     inst = load_instruments(s)
     log.info("Инструментов: %d", len(inst))
 
-    last_bal = time.time()
-
-    cooldown = {}
     grid = None
-    hot_logged = False
-    day_logged = False
+    last_bal = 0.0
     try:
         while True:
             if web.CONTROL["paused"]:
-                web.update(state="на паузе — нажми «Старт» на странице")
-                if web.CONTROL["msg"].startswith("Остановка"):
-                    web.CONTROL["msg"] = "Бот на паузе, ордера сняты, позиция закрыта"
+                web.update(state="на паузе — впиши монету и нажми «Старт»")
                 time.sleep(1)
                 continue
-            manual = web.CONTROL["symbol"]
-            if manual and manual not in inst:
-                log.error("Монеты %s нет среди USDT-фьючерсов Bybit — возвращаю сканер", manual)
-                web.set_symbol("")
-                web.CONTROL["msg"] = f"Монеты {manual} нет на Bybit (USDT-перп)"
-                manual = ""
-            if not manual and a.ai_day_loss > 0 and day_pnl() <= -a.ai_day_loss:
-                web.update(state="лимит убытка за сутки (%.2f$ ≤ −%g$) — новые сетки с 00:00 UTC" % (day_pnl(), a.ai_day_loss))
-                if not day_logged:
-                    log.warning("Лимит: убыток за сутки %.2f$ ≥ %g$ — новые сетки не открываю до 00:00 UTC",
-                                -day_pnl(), a.ai_day_loss)
-                    day_logged = True
-                pause_wait(60)
+            sym = web.CONTROL["symbol"]
+            if not sym:
+                web.CONTROL["msg"] = "Спочатку впиши монету і натисни «Зберегти»"
+                web.CONTROL["paused"] = True
                 continue
-            day_logged = False
-            if not manual:
-                hot = market_too_hot(a)
-                if hot:
-                    if not hot_logged:
-                        log.info("Рынок горячий: волатильность ×%.2f ≥ ×%.2f — новую сетку не открываю, жду",
-                                 hot, entry_max_vol(a))
-                        hot_logged = True
-                    web.update(state="рынок горячий (волат. ×%.2f) — жду, сетку не открываю" % hot)
-                    pause_wait(60)
-                    continue
-                if hot_logged:
-                    log.info("Рынок успокоился — снова ищу монету")
-                    hot_logged = False
-            web.update(state=("ставлю сетку на " + manual) if manual else "сканирую рынок", error="")
+            a = params_ns(base)
+            if sym not in inst:
+                web.CONTROL["msg"] = f"Монети {sym} немає серед USDT-ф'ючерсів Bybit"
+                web.CONTROL["paused"] = True
+                continue
+            web.update(state="ставлю сетку на " + sym, error="")
             try:
-                if manual:
-                    m = analyze(klines(s, manual, a.window + 1), a)
-                    if not m:
-                        raise RuntimeError(f"нет свечей по {manual}")
-                    m["symbol"] = manual
-                    cands = [m]
-                else:
-                    cands = scan(s, inst, a)
+                price = float(api(s.get_tickers, category=CAT, symbol=sym)["result"]["list"][0]["lastPrice"])
+                free = available(s) if not a.dry else 100.0
+                margin = free * a.deposit_pct / 100
+                half = a.width_pct / 200
+                cand = {"symbol": sym, "price": price, "grids": a.max_levels, "lower": price * (1 - half),
+                        "upper": price * (1 + half), "size": margin}
+                log.info("%s: маржа %.2f$ (%g%% вільних %.2f$), діапазон ±%g%%", sym, margin, a.deposit_pct, free,
+                         a.width_pct / 2)
+                web.update(budget=round(margin, 2))
+                g = Grid(s, a, cand, inst[sym])
+                if not a.dry and g.has_position():
+                    raise ValueError(f"{sym}: уже есть позиция или ордера — сначала закрой их на Bybit")
             except Exception as e:  # noqa: BLE001
-                log.error("Ошибка скана: %s", e)
-                web.update(error="Ошибка скана: %s" % e)
-                time.sleep(30)
+                log.error("Старт не вдався: %s", e)
+                web.update(error=str(e))
+                web.CONTROL["msg"] = "Не вдалося: " + str(e)[:200]
+                web.CONTROL["paused"] = True
                 continue
-            if web.CONTROL["paused"]:
-                continue
-            now = time.time()
-            if not manual:
-                cands = [c for c in cands if cooldown.get(c["symbol"], 0) < now]
-            grid = None
-            for c in cands:
-                c = cap_size(s, a, c)
-                try:
-                    try:
-                        g = Grid(s, a, c, inst[c["symbol"]])
-                    except ValueError as e:
-                        if not c.get("nn_fallback") or a.ai:
-                            raise
-                        # настройки сети не влезают в минимальный лот биржи — обычные настройки
-                        log.info("%s; беру обычные настройки", e)
-                        fb = c["nn_fallback"]
-                        c = {**c, "cfg": None, "size": min(1.0, float(c.get("size", 1.0))) if a.ai_max_bal_pct > 0 else 1.0,
-                             "grids": fb["levels"],
-                             "nn": {"pred": fb["pred"], "feats": fb["feats"], "levels": fb["levels"], "cfg": None}}
-                        g = Grid(s, a, c, inst[c["symbol"]])
-                    if not a.dry and g.has_position():
-                        log.info("%s: уже есть позиция или ордера, пропускаю", c["symbol"])
-                        continue
-                    grid = g
-                    break
-                except ValueError as e:
-                    log.info("%s", e)
-            if not grid:
-                if a.ai and not (BRAIN and BRAIN.active) and not manual:
-                    web.update(state="только AI: нейросеть ещё не прошла проверку — сетки не открываю, жду")
-                else:
-                    log.info("Подходящих пар нет, жду 60 сек")
-                    web.update(state="подходящих монет нет, жду")
-                pause_wait(60)
-                continue
-
-            web.update(state="ставлю сетку " + grid.sym)
-            grid.start(next(c["price"] for c in cands if c["symbol"] == grid.sym))
+            grid = g
+            grid.start(price)
             web.update(state="сетка работает: " + grid.sym)
             if a.dry:
-                cooldown[grid.sym] = now + a.cooldown * 60
                 grid = None
-                pause_wait(60)
+                web.CONTROL["paused"] = True
                 continue
 
             while True:
                 time.sleep(a.poll)
                 reason = "стоп со страницы" if web.CONTROL["paused"] else grid.closing
-                ms = web.CONTROL["symbol"]
-                if not reason and ms and ms != grid.sym:
-                    reason = f"выбрана монета {ms}"
+                if not reason and web.CONTROL["symbol"] != grid.sym:
+                    reason = "вибрано іншу монету"
                 if not reason:
                     try:
                         grid.sync()
-                        price = grid.last_price()
-                        grid.follow(price)
-                        grid.pos_take(price)
-                        reason = grid.check_exit(price)
-                        if not reason and BRAIN and time.time() - grid.nn_checked >= 60:
-                            grid.nn_checked = time.time()
-                            reason = brain_watch(s, a, grid)
+                        px = grid.last_price()
+                        grid.follow(px)
+                        grid.pos_take(px)
+                        reason = grid.check_exit(px)
                         if time.time() - last_bal > 60:
                             last_bal = time.time()
                             balance(s)
@@ -1175,13 +875,15 @@ def main():
                             break
                     except Exception as e:  # noqa: BLE001
                         log.error("Ошибка закрытия: %s — повтор", e)
-            cooldown[grid.sym] = time.time() + a.cooldown * 60
             grid = None
+            web.CONTROL["paused"] = True      # ручной режим: после закрытия новую сетку сам не ставлю
+            web.CONTROL["msg"] = "Сітку закрито: " + reason
+            web.update(state="на паузе — сетка закрыта")
     except KeyboardInterrupt:
         log.info("Остановка…")
-        if grid and not a.keep_on_exit and not a.dry:
+        if grid and not base.keep_on_exit and not base.dry:
             web.update(state="перезапуск: закрываю позицию лимитками")
-            grid.close("перезапуск/остановка сервиса", timeout=a.term_timeout)
+            grid.close("перезапуск/остановка сервиса", timeout=base.term_timeout)
 
 
 if __name__ == "__main__":
