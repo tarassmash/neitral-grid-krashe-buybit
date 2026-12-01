@@ -1,0 +1,9 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "deploy": {
+    "startCommand": "python bybit_grid_bot.py",
+    "restartPolicyType": "ALWAYS",
+    "sleepApplication": false,
+    "numReplicas": 1
+  }
+}
