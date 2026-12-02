@@ -849,6 +849,9 @@ def params_ns(base):
         ns.tp_pct, ns.pos_tp = 1.5, 0.0
         ns.postonly = True
         ns.fee = 0.02
+        if int(pr["ultra"]) == 2:
+            # ТУРБО (як у Щукіні): 2 рівні, крок 0.3% — мікро-тейк ~+0.26% після комісії, миттєве перевиставлення
+            ns.max_levels, ns.width_pct, ns.tp_pct = 2, 0.3, 0.8
     ns.budget = 1.0                      # маржа сетки задаётся ниже через size (в $)
     return ns
 
@@ -986,6 +989,8 @@ def main():
                 continue
 
             reasons = []
+            day0 = day_pnl()
+            turbo_guard = int(web.PARAMS.get("ultra", 0)) == 2
             while grids:
                 time.sleep(a.poll if len(grids) == 1 else max(a.poll, 2.0))
                 for grid in list(grids):
@@ -1022,6 +1027,12 @@ def main():
                                         log.error("%s: не вдалося перезапустити сітку: %s", grid.sym, e)
                         except Exception as e:  # noqa: BLE001
                             log.error("%s: ошибка закрытия: %s — повтор", grid.sym, e)
+                if turbo_guard and not web.CONTROL["paused"]:
+                    loss = day_pnl() - day0 + sum(g.pnl() for g in grids)
+                    if loss <= -free * 0.03:       # як у Щукіні: авто-вимкнення при −3% депозиту
+                        log.warning("ТУРБО: збиток %.2f$ ≥ 3%% депозиту — зупиняю", loss)
+                        web.CONTROL["paused"] = True
+                        web.CONTROL["msg"] = f"Турбо вимкнено: збиток {loss:.2f}$ ≥ 3% депозиту"
                 if time.time() - last_bal > 60:
                     last_bal = time.time()
                     try:
