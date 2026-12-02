@@ -43,7 +43,7 @@ import signal
 import sys
 import threading
 import time
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -919,140 +919,226 @@ def main():
             threading.Thread(target=run_scan, args=(market, inst, float(web.PARAMS["swing_pct"])), daemon=True).start()
     web.SCAN_FN = _scan
 
-    day_pnl()                            # підвантажити PnL за сьогодні (UTC) для показу на сторінці
-    grids = []
-    last_bal = 0.0
+    run_turbo(s, inst, market, base)
+
+
+# ---------------------------------------------------------------- ТУРБО: пари лімиток, закриття ТІЛЬКИ в плюс
+
+OFF_PCT = 0.03        # вхідна лімітка стоїть на 0.03% глибше найкращої ціни
+DRIFT_PCT = 0.06      # вхідну лімітку перевиставляємо, якщо ціна пішла від неї далі ніж на 0.06%
+TOP_N = 10
+
+
+def _cancel(s, sym, oid):
+    try:
+        s.cancel_order(category=CAT, symbol=sym, orderId=oid)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _place(s, sym, side, qty, px, idx, reduce):
+    try:
+        kw = {"reduceOnly": True} if reduce else {}
+        r = s.place_order(category=CAT, symbol=sym, side=side, orderType="Limit", qty=str(qty), price=str(px),
+                          timeInForce="PostOnly", positionIdx=idx, **kw)
+        return r["result"]["orderId"]
+    except Exception as e:  # noqa: BLE001
+        log.info("%s: %s %s @ %s не встала (%s)", sym, side, qty, px, str(e)[:100])
+        return None
+
+
+def fetch_state(s):
+    tk = {x["symbol"]: x for x in api(s.get_tickers, category=CAT)["result"]["list"]}
+    pos = {}
+    for p in api(s.get_positions, category=CAT, settleCoin="USDT", limit=200)["result"]["list"]:
+        size = D(p.get("size") or 0)
+        if size > 0:
+            pos[(p["symbol"], int(p.get("positionIdx") or 0))] = (size, D(p.get("avgPrice") or 0), float(p.get("unrealisedPnl") or 0))
+    orders, cursor = {}, None
+    while True:
+        kw = {"category": CAT, "settleCoin": "USDT", "limit": 50}
+        if cursor:
+            kw["cursor"] = cursor
+        r = api(s.get_open_orders, **kw)["result"]
+        for o in r["list"]:
+            orders.setdefault((o["symbol"], int(o.get("positionIdx") or 0)), []).append(o)
+        cursor = r.get("nextPageCursor")
+        if not cursor:
+            break
+    return tk, pos, orders
+
+
+def manage_leg(s, sym, idx, ins, tk, pos, orders, margin, lev, take, entries):
+    """Одна нога (1 = лонг, 2 = шорт). Є позиція -> одна закриваюча лімітка від ЦІНИ ВХОДУ +take (завжди в плюс).
+    Позиції нема -> одна вхідна PostOnly-лімітка біля ринку (йде за ціною, поки позиції немає)."""
+    tick = ins["tick"]
+    bid, ask = D(tk["bid1Price"]), D(tk["ask1Price"])
+    legs = orders.get((sym, idx), [])
+    exits = [o for o in legs if o.get("reduceOnly")]
+    ents = [o for o in legs if not o.get("reduceOnly")]
+    long_ = idx == 1
+    if (sym, idx) in pos:
+        size, avg, _u = pos[(sym, idx)]
+        for o in ents:                                   # позицію не нарощуємо
+            _cancel(s, sym, o["orderId"])
+        base_px = (round_step(avg * (1 + D(take) / 100), tick, ROUND_UP) if long_
+                   else round_step(avg * (1 - D(take) / 100), tick, ROUND_DOWN))
+        px = max(base_px, ask) if long_ else min(base_px, bid)
+        for o in exits:
+            ok_px = D(o["price"])
+            ok_qty = D(o.get("leavesQty") or o["qty"]) == size
+            good = ok_px >= base_px if long_ else ok_px <= base_px
+            near = ok_px <= px * D("1.001") if long_ else ok_px >= px * D("0.999")
+            if ok_qty and good and near and len(exits) == 1:
+                return
+        for o in exits:
+            _cancel(s, sym, o["orderId"])
+        _place(s, sym, "Sell" if long_ else "Buy", size, px, idx, True)
+        return
+    for o in exits:
+        _cancel(s, sym, o["orderId"])
+    if not entries:
+        for o in ents:
+            _cancel(s, sym, o["orderId"])
+        return
+    off = D(OFF_PCT) / 100
+    if long_:
+        px = min(round_step(bid * (1 - off), tick, ROUND_DOWN), bid - tick)
+    else:
+        px = max(round_step(ask * (1 + off), tick, ROUND_UP), ask + tick)
+    if len(ents) == 1 and abs(D(ents[0]["price"]) - px) / px * 100 <= DRIFT_PCT:
+        return
+    for o in ents:
+        _cancel(s, sym, o["orderId"])
+    qty = round_step(D(margin) * D(lev) / 2 / px, ins["qty_step"])
+    if qty < ins["min_qty"] or qty * px < ins["min_notional"] * D("1.05"):
+        raise ValueError(f"{sym}: лот {qty} замалий (мін. {ins['min_qty']} / {ins['min_notional']}$) — збільш плече або вибери іншу монету")
+    _place(s, sym, "Buy" if long_ else "Sell", qty, px, idx, False)
+
+
+def closed_pnl_today(s):
+    import calendar
+    start = calendar.timegm(time.strptime(time.strftime("%Y-%m-%d", time.gmtime()), "%Y-%m-%d")) * 1000
+    total, cursor = 0.0, None
+    for _ in range(10):
+        kw = {"category": CAT, "startTime": start, "limit": 100}
+        if cursor:
+            kw["cursor"] = cursor
+        r = api(s.get_closed_pnl, **kw)["result"]
+        total += sum(float(x.get("closedPnl") or 0) for x in r["list"])
+        cursor = r.get("nextPageCursor")
+        if not cursor:
+            break
+    return total
+
+
+def run_turbo(s, inst, market, base):
+    syms, margin, t0 = [], 0.0, time.time()
+    fills, was_pos, bad = {}, set(), set()
+    last_day = 0.0
+    web.update(state="на паузі — натисни «СТАРТ»")
     try:
         while True:
-            if web.CONTROL["paused"]:
-                web.update(state="на паузе — впиши монету и нажми «Старт» або «Старт топ-5»")
+            paused = web.CONTROL["paused"]
+            if paused and not syms:
                 time.sleep(1)
                 continue
-            a = params_ns(base)
-            top = int(web.CONTROL.get("top") or 0)
-            if top:
-                # топ-N монет за кількістю рухів: свіжий скан, потім сітки на перші, на які вистачає маржі
-                web.update(state=f"шукаю топ-{top} монет за 30 хв…", error="")
-                run_scan(market, inst, float(web.PARAMS["swing_pct"]))
-                cands = [r["symbol"] for r in web.SCAN["rows"]]
-                want = top
-            else:
-                sym = web.CONTROL["symbol"]
-                cands = [sym] if sym else []
-                want = 1
-            if not cands:
-                web.CONTROL["msg"] = "Немає монет: впиши монету або натисни «Знайти волатильні»"
-                web.CONTROL["paused"] = True
-                continue
-            web.update(state="ставлю сітки…", error="")
+            if not paused and not syms:
+                web.update(state="шукаю топ-10 найрухливіших монет…", error="")
+                try:
+                    run_scan(market, inst, 0.3)
+                    cands = [r["symbol"] for r in web.SCAN["rows"]][:TOP_N]
+                    _tk, pos, _o = fetch_state(s)
+                    held = sorted({k[0] for k in pos})
+                    free = available(s)
+                except Exception as e:  # noqa: BLE001
+                    log.error("Старт не вдався: %s", e)
+                    web.CONTROL.update(paused=True, msg="Старт не вдався: " + str(e)[:150])
+                    continue
+                if not cands and not held:
+                    web.CONTROL.update(paused=True, msg="Не знайшов рухливих монет — спробуй ще раз")
+                    continue
+                syms = list(dict.fromkeys(cands + held))
+                margin = free * float(web.PARAMS["deposit_pct"]) / 100 / max(len(cands), 1)
+                lev = float(web.PARAMS["leverage"])
+                ready = []
+                for sym in syms:
+                    try:
+                        if not is_hedge(s, sym):
+                            api(s.switch_position_mode, category=CAT, symbol=sym, mode=3)
+                        api(s.set_leverage, category=CAT, symbol=sym, buyLeverage=str(min(lev, inst[sym]["max_lev"])),
+                            sellLeverage=str(min(lev, inst[sym]["max_lev"])))
+                        ready.append(sym)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("%s: пропускаю (%s)", sym, str(e)[:120])
+                syms = ready
+                bad.clear()
+                t0 = time.time()
+                log.info("ТУРБО старт: %d монет, маржа %.2f$ на монету, плече %sx, тейк %s%%: %s", len(syms), margin, lev,
+                         web.PARAMS["take_pct"], ", ".join(syms))
+                web.update(state="ТУРБО працює: " + ", ".join(syms), budget=round(margin, 2), leverage=lev)
+                web.CONTROL["msg"] = "Запущено"
+            lev = float(web.PARAMS["leverage"])
+            take = float(web.PARAMS["take_pct"])
             try:
-                free = available(s) if not a.dry else 100.0
+                tk, pos, orders = fetch_state(s)
             except Exception as e:  # noqa: BLE001
-                log.error("Баланс не отримано: %s", e)
-                web.CONTROL["msg"] = "Баланс не отримано: " + str(e)[:150]
-                web.CONTROL["paused"] = True
+                log.error("Стан не отримано: %s", e)
+                time.sleep(3)
                 continue
-            margin = free * a.deposit_pct / 100 / want
-            web.update(budget=round(margin, 2), leverage=a.leverage)
-            log.info("Старт: %d сіток, маржа %.2f$ кожна (%g%% вільних %.2f$ / %d)", want, margin, a.deposit_pct, free, want)
-            errors = []
-            for sym in cands:
-                if len(grids) >= want:
-                    break
-                if sym not in inst:
-                    errors.append(f"{sym}: немає на Bybit")
+            for sym in list(syms):
+                if sym in bad or sym not in tk:
                     continue
                 try:
-                    price = float(api(s.get_tickers, category=CAT, symbol=sym)["result"]["list"][0]["lastPrice"])
-                    half = a.width_pct / 200
-                    cand = {"symbol": sym, "price": price, "grids": a.max_levels, "lower": price * (1 - half),
-                            "upper": price * (1 + half), "size": margin}
-                    g = Grid(s, a, cand, inst[sym])
-                    if not a.dry and g.has_position():
-                        raise ValueError(f"{sym}: уже є позиція або ордери — пропускаю")
-                    g.start(price)
-                    grids.append(g)
+                    for idx in (1, 2):
+                        manage_leg(s, sym, idx, inst[sym], tk[sym], pos, orders, margin,
+                                   min(lev, inst[sym]["max_lev"]), take, not paused)
+                except ValueError as e:
+                    log.warning("%s", e)
+                    bad.add(sym)
                 except Exception as e:  # noqa: BLE001
-                    log.info("%s: пропускаю (%s)", sym, str(e)[:160])
-                    errors.append(str(e)[:120])
-            if not grids:
-                log.error("Старт не вдався: %s", "; ".join(errors))
-                web.update(error="; ".join(errors)[:300])
-                web.CONTROL["msg"] = "Не вдалося поставити жодної сітки: " + "; ".join(errors)[:200]
-                web.CONTROL["paused"] = True
-                continue
-            if len(grids) < want:
-                log.warning("Поставлено %d з %d сіток (решта не пройшли за маржею/позицією)", len(grids), want)
-            web.update(state="сітки працюють: " + ", ".join(g.sym for g in grids))
-            if a.dry:
-                grids = []
-                web.CONTROL["paused"] = True
-                continue
-
-            reasons = []
-            day0 = day_pnl()
-            turbo_guard = False        # автовимкнення по збитку прибрано: закриваємо тільки в плюс
-            while grids:
-                time.sleep(a.poll if len(grids) == 1 else max(a.poll, 2.0))
-                for grid in list(grids):
-                    reason = "стоп со страницы" if web.CONTROL["paused"] else grid.closing
-                    if not reason and not top and web.CONTROL["symbol"] != grid.sym:
-                        reason = "вибрано іншу монету"
-                    if not reason:
-                        try:
-                            grid.sync()
-                            px = grid.last_price()
-                            grid.follow(px)
-                            grid.pos_take(px)
-                            reason = grid.check_exit(px)
-                        except Exception as e:  # noqa: BLE001
-                            log.error("%s: ошибка цикла: %s", grid.sym, e)
-                            continue
-                    if reason:
-                        try:
-                            if grid.close(reason):
-                                grids.remove(grid)
-                                reasons.append(f"{grid.sym}: {reason}")
-                                if reason.startswith("тейк-профит") and not web.CONTROL["paused"]:
-                                    # прибуток зафіксовано — одразу ставлю свіжу сітку на тій самій монеті
-                                    try:
-                                        px0 = float(api(s.get_tickers, category=CAT, symbol=grid.sym)["result"]["list"][0]["lastPrice"])
-                                        h = a.width_pct / 200
-                                        ng = Grid(s, a, {"symbol": grid.sym, "price": px0, "grids": a.max_levels,
-                                                         "lower": px0 * (1 - h), "upper": px0 * (1 + h),
-                                                         "size": grid.budget}, inst[grid.sym])
-                                        ng.start(px0)
-                                        grids.append(ng)
-                                        log.info("%s: нова сітка після тейка", grid.sym)
-                                    except Exception as e:  # noqa: BLE001
-                                        log.error("%s: не вдалося перезапустити сітку: %s", grid.sym, e)
-                        except Exception as e:  # noqa: BLE001
-                            log.error("%s: ошибка закрытия: %s — повтор", grid.sym, e)
-                if turbo_guard and not web.CONTROL["paused"]:
-                    loss = day_pnl() - day0 + sum(g.pnl() for g in grids)
-                    if loss <= -free * 0.03:       # як у Щукіні: авто-вимкнення при −3% депозиту
-                        log.warning("ТУРБО: збиток %.2f$ ≥ 3%% депозиту — зупиняю", loss)
-                        web.CONTROL["paused"] = True
-                        web.CONTROL["msg"] = f"Турбо вимкнено: збиток {loss:.2f}$ ≥ 3% депозиту"
-                if time.time() - last_bal > 60:
-                    last_bal = time.time()
-                    try:
-                        balance(s)
-                    except Exception:  # noqa: BLE001
-                        pass
-            web.CONTROL["paused"] = True      # ручной режим: после закрытия новые сетки сам не ставлю
-            web.CONTROL["top"] = 0
-            web.CONTROL["msg"] = "Сітки закрито: " + "; ".join(reasons)[:200]
-            web.update(state="на паузе — сетки закрыты")
-    except KeyboardInterrupt:
-        log.info("Остановка…")
-        if grids and not base.keep_on_exit and not base.dry:
-            web.update(state="перезапуск: закрываю позиции лимитками")
-            for grid in grids:
+                    log.error("%s: помилка циклу: %s", sym, e)
+                L = pos.get((sym, 1)); S = pos.get((sym, 2))
+                for idx, leg in ((1, L), (2, S)):
+                    if leg is None and (sym, idx) in was_pos:
+                        was_pos.discard((sym, idx))
+                        fills[sym] = fills.get(sym, 0) + 1
+                    elif leg is not None:
+                        was_pos.add((sym, idx))
+                web.set_grid(sym, {
+                    "symbol": sym, "lower": float(tk[sym]["bid1Price"]), "upper": float(tk[sym]["ask1Price"]),
+                    "levels": 2, "step_pct": take, "qty": "", "open_orders": len(orders.get((sym, 1), [])) + len(orders.get((sym, 2), [])),
+                    "fills": fills.get(sym, 0), "profit": sum(x[2] for x in (L, S) if x),
+                    "net": f"L {L[0] if L else 0} / S {S[0] if S else 0}", "shifts": 0, "started": t0,
+                    "closing": None, "budget": round(margin, 2)})
+            if time.time() - last_day > 30:
+                last_day = time.time()
                 try:
-                    grid.close("перезапуск/остановка сервиса", timeout=base.term_timeout)
-                except Exception as e:  # noqa: BLE001
-                    log.error("%s: не закрыл при остановке: %s", grid.sym, e)
+                    web.update(day_pnl=closed_pnl_today(s))
+                    balance(s)
+                except Exception:  # noqa: BLE001
+                    pass
+            if paused:
+                # стоп: вхідні ордери зняті; закриваючі ліміти з тейком лишаються на біржі, поки не виконаються
+                with web.LOCK:
+                    web.STATUS["grids"].clear()
+                held = sorted({k[0] for k in pos})
+                web.CONTROL["msg"] = ("Зупинено. На біржі лишились тейки по: " + ", ".join(held)) if held else "Зупинено, позицій немає"
+                web.update(state="на паузі")
+                log.info("СТОП: вхідні ордери зняті, відкриті позиції: %s", ", ".join(held) or "немає")
+                syms = []
+                continue
+            time.sleep(3)
+    except KeyboardInterrupt:
+        log.info("Зупинка сервісу: знімаю вхідні ордери (тейки лишаються на біржі)")
+        try:
+            _tk, _pos, orders = fetch_state(s)
+            for (sym, _i), lst in orders.items():
+                for o in lst:
+                    if sym in syms and not o.get("reduceOnly"):
+                        _cancel(s, sym, o["orderId"])
+        except Exception as e:  # noqa: BLE001
+            log.error("Не зняв вхідні ордери: %s", e)
 
 
 if __name__ == "__main__":

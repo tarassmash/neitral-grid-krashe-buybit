@@ -57,16 +57,9 @@ SCAN_FN = None   # задаёт bybit_grid_bot.main(): запускает ска
 PARAM_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "params.json")
 # имя: (по умолчанию, минимум, максимум, подпись)
 PARAM_SPEC = {
-    "ultra": (0, 0, 2, "Режим: 0 звичайний, 1 УЛЬТРА, 2 ТУРБО (мікро-тейки)"),
     "leverage": (3, 1, 100, "Плече (1–100)"),
     "deposit_pct": (90.0, 1.0, 95.0, "Маржа, % вільного балансу"),
-    "levels": (6, 2, 20, "Рівнів сітки"),
-    "width_pct": (6.0, 0.5, 50.0, "Ширина діапазону, %"),
-    "pos_tp": (0.5, 0.0, 20.0, "Трейлінг вмикається при плюсі, %"),
-    "trail_pull": (0.25, 0.05, 20.0, "Відкат від піку, %"),
-    "tp_pct": (4.0, 0.0, 100.0, "Швидкий тейк, % маржі (0 = вимк.)"),
-    "lotk": (1.15, 1.0, 3.0, "Ріст лота до країв (1 = рівні)"),
-    "swing_pct": (0.4, 0.1, 5.0, "Скан: мін. розмах руху, %"),
+    "take_pct": (0.3, 0.12, 5.0, "Тейк, % від ціни входу"),
 }
 PARAMS = {k: v[0] for k, v in PARAM_SPEC.items()}
 try:
@@ -76,6 +69,9 @@ try:
                 PARAMS[_k] = _v
 except (OSError, ValueError):
     pass
+
+
+PARAMS.setdefault("swing_pct", 0.4)
 
 
 def set_params(form):
@@ -89,7 +85,7 @@ def set_params(form):
         except ValueError:
             continue
         v = min(hi, max(lo, v))
-        PARAMS[k] = int(round(v)) if k in ("levels", "leverage", "ultra") else v
+        PARAMS[k] = int(round(v)) if k in ("leverage",) else v
     try:
         os.makedirs(os.path.dirname(PARAM_FILE), exist_ok=True)
         with open(PARAM_FILE, "w", encoding="utf-8") as f:
@@ -185,21 +181,17 @@ def render():
         f'autocomplete="off"></label>' for k, (d, _lo, _hi, t) in PARAM_SPEC.items())
     controls = f"""
 <form class="ctrl" method="post">{key_input}
-  <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>Старт</button>
-  <button formaction="/api/start5" class="start" {'disabled' if not paused else ''}>Старт топ-5</button>
-  <button formaction="/api/start10" class="start" {'disabled' if not paused else ''}>Старт топ-10</button>
+  <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>СТАРТ ТУРБО (топ-10)</button>
   <button formaction="/api/stop" class="stop" {'disabled' if paused else ''}>Стоп</button>
-  <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'Сітка працює'}</span>{msg}
+  <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'ТУРБО працює'}</span>{msg}
 </form>
 <form class="ctrl pform" method="post" style="margin-top:10px">{'<input type="hidden" name="key">' if CONTROL_KEY else ''}
-  <label class="pf"><span>Монета</span><input data-p name="symbol" placeholder="напр. AKE" value="{escape(s.get('manual_symbol') or '')}" autocomplete="off"></label>
   {fields}
   <button formaction="/api/params" class="start">Зберегти</button>
-  <button formaction="/api/scan" class="start">Знайти волатильні (30 хв)</button>
 </form>
-<p class="muted small">Повністю ручний режим: монету й параметри задаєш сам. «Старт» ставить одну сітку на вибрану монету навколо поточної ціни.
-Автопошуку монет немає. «Стоп» знімає ордери й закриває позицію лімітками. Після стопу по збитку бот теж лишається на паузі.
-Зміни параметрів застосовуються до наступного «Старту». Трейлінг: позиція в плюсі ≥ порога, відкат від піку → позиція закривається лімітками, сітка ставиться знову.</p>"""
+<p class="muted small">Одна кнопка: бот бере 10 найрухливіших монет за 30 хв і на кожній ставить вхідні PostOnly-ліміти (лонг нижче, шорт вище ціни).
+Коли вхід виконався, одразу ставиться закриваюча лімітка на «ціна входу + тейк» — позиція закривається тільки в плюс, стопа немає.
+«Стоп» знімає вхідні ордери, а тейки відкритих позицій лишаються на біржі.</p>"""
 
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -396,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                 CONTROL["msg"] = "Шукаю монети з найбільшою кількістю рухів за 30 хв…"
         elif self.path.startswith("/api/start"):
             if CONTROL["paused"]:
-                CONTROL["top"] = 10 if self.path.startswith("/api/start10") else 5 if self.path.startswith("/api/start5") else 0
+                CONTROL["top"] = 10
                 set_params(form)
                 CONTROL["paused"] = False
                 CONTROL["msg"] = "Запущен"
