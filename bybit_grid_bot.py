@@ -272,6 +272,16 @@ def chase_flat(s, sym, ins, a, timeout):
         else:
             px = bid - tick * a.chase_slip if close_side == "Sell" else ask + tick * a.chase_slip
             tif = "IOC"
+        try:        # закриваємо тільки в плюс: не гірше середньої ціни входу ноги + запас на комісію
+            for pp in api(s.get_positions, category=CAT, symbol=sym)["result"]["list"]:
+                if int(pp.get("positionIdx") or 0) == idx and D(pp.get("size") or 0) > 0 and float(pp.get("avgPrice") or 0) > 0:
+                    avg = D(pp["avgPrice"])
+                    if close_side == "Sell":
+                        px = max(px, (avg * D("1.0008") / tick).to_integral_value(rounding="ROUND_UP") * tick)
+                    else:
+                        px = min(px, (avg * D("0.9992") / tick).to_integral_value(rounding="ROUND_DOWN") * tick)
+        except Exception:  # noqa: BLE001
+            pass
         tries += 1
         try:
             r = api(s.place_order, category=CAT, symbol=sym, side=close_side, orderType="Limit",
@@ -561,13 +571,6 @@ class Grid:
     def sync(self):
         r = api(self.s.get_open_orders, category=CAT, symbol=self.sym, limit=50)
         open_ids = {o["orderId"] for o in r["result"]["list"]}
-        if not self.closing:
-            for oid in open_ids - set(self.live):          # лишние ордера (дубли): сетка их не ведёт — снимаем
-                try:
-                    self.s.cancel_order(category=CAT, symbol=self.sym, orderId=oid)
-                    log.warning("%s: снял лишний ордер %s (не из сетки)", self.sym, oid)
-                except Exception:  # noqa: BLE001
-                    pass
         for oid in [x for x in self.live if x not in open_ids]:
             info = self.order_info(oid)
             if info is not None:
@@ -687,9 +690,7 @@ class Grid:
         pnl = self.pnl()
         if self.tp_usdt and pnl >= self.tp_usdt:
             return f"тейк-профит {pnl:.2f}$"
-        if self.stop_usdt and pnl <= -self.stop_usdt:
-            return f"стоп по убытку {pnl:.2f}$"
-        if self.a.exit_er > 0 and time.time() - self.er_checked > 30:
+        if False and self.a.exit_er > 0 and time.time() - self.er_checked > 30:
             self.er_checked = time.time()
             m = analyze(klines(self.s, self.sym, self.a.window + 1), self.a)
             if m and m["er"] > self.a.exit_er:
@@ -836,7 +837,7 @@ def params_ns(base):
     ns.max_levels = int(pr["levels"])
     ns.pos_tp = float(pr["pos_tp"])
     ns.trail_pull = float(pr["trail_pull"])
-    ns.max_loss = float(pr["max_loss"])
+    ns.max_loss = 0.0                    # стопа немає: закриваємо тільки в плюс
     ns.tp_pct = float(pr["tp_pct"])
     ns.lotk = float(pr["lotk"])
     ns.deposit_pct = float(pr["deposit_pct"])
@@ -990,7 +991,7 @@ def main():
 
             reasons = []
             day0 = day_pnl()
-            turbo_guard = int(web.PARAMS.get("ultra", 0)) == 2
+            turbo_guard = False        # автовимкнення по збитку прибрано: закриваємо тільки в плюс
             while grids:
                 time.sleep(a.poll if len(grids) == 1 else max(a.poll, 2.0))
                 for grid in list(grids):
