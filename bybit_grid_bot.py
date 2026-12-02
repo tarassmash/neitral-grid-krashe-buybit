@@ -507,7 +507,8 @@ class Grid:
                 return
         try:
             r = api(self.s.place_order, category=CAT, symbol=self.sym, side=side, orderType="Limit",
-                    qty=str(q), price=str(self.levels[i]), timeInForce="GTC", positionIdx=idx, **kw)
+                    qty=str(q), price=str(self.levels[i]),
+                    timeInForce="PostOnly" if getattr(self.a, "postonly", False) else "GTC", positionIdx=idx, **kw)
             self.live[r["result"]["orderId"]] = (i, side, idx, q)
         except Exception as e:  # noqa: BLE001
             msg = str(e)
@@ -841,6 +842,15 @@ def params_ns(base):
     ns.deposit_pct = float(pr["deposit_pct"])
     ns.leverage = float(pr["leverage"])          # плече з сторінки (1–100)
     ns.width_pct = float(pr["width_pct"])
+    ns.postonly = False
+    if int(pr.get("ultra", 0)):
+        # УЛЬТРА: вузька сітка, швидкий тейк, ордери тільки PostOnly (мейкер ~0.02%, без тейкера), без трейлінгу
+        ns.max_levels, ns.width_pct, ns.lotk = 4, 0.8, 1.0
+        ns.tp_pct, ns.pos_tp = 1.5, 0.0
+        ns.max_loss = min(ns.max_loss, 10.0) if ns.max_loss > 0 else 10.0
+        ns.postonly = True
+        ns.chase_tries = max(ns.chase_tries, 15)
+        ns.fee = 0.02
     ns.budget = 1.0                      # маржа сетки задаётся ниже через size (в $)
     return ns
 

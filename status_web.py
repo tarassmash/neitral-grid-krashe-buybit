@@ -57,6 +57,7 @@ SCAN_FN = None   # задаёт bybit_grid_bot.main(): запускает ска
 PARAM_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "params.json")
 # имя: (по умолчанию, минимум, максимум, подпись)
 PARAM_SPEC = {
+    "ultra": (0, 0, 1, "УЛЬТРА-режим: швидкий скальп, лише мейкер (0/1)"),
     "leverage": (3, 1, 100, "Плече (1–100)"),
     "deposit_pct": (90.0, 1.0, 95.0, "Маржа, % вільного балансу"),
     "levels": (6, 2, 20, "Рівнів сітки"),
@@ -89,7 +90,7 @@ def set_params(form):
         except ValueError:
             continue
         v = min(hi, max(lo, v))
-        PARAMS[k] = int(round(v)) if k in ("levels", "leverage") else v
+        PARAMS[k] = int(round(v)) if k in ("levels", "leverage", "ultra") else v
     try:
         os.makedirs(os.path.dirname(PARAM_FILE), exist_ok=True)
         with open(PARAM_FILE, "w", encoding="utf-8") as f:
