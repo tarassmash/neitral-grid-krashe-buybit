@@ -181,7 +181,7 @@ def render():
         f'autocomplete="off"></label>' for k, (d, _lo, _hi, t) in PARAM_SPEC.items())
     controls = f"""
 <form class="ctrl" method="post">{key_input}
-  <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>СТАРТ ТУРБО (топ-10)</button>
+  <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>СТАРТ ТУРБО (топ-1)</button>
   <button formaction="/api/stop" class="stop" {'disabled' if paused else ''}>Стоп</button>
   <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'ТУРБО працює'}</span>{msg}
 </form>
@@ -189,7 +189,7 @@ def render():
   {fields}
   <button formaction="/api/params" class="start">Зберегти</button>
 </form>
-<p class="muted small">Одна кнопка: бот бере 10 найрухливіших монет за 30 хв і на кожній ставить вхідні PostOnly-ліміти (лонг нижче, шорт вище ціни).
+<p class="muted small">Одна кнопка: бот бере найрухливішу монету зі списку за 30 хв і ставить на ній вхідні PostOnly-ліміти (лонг нижче, шорт вище ціни).
 Коли вхід виконався, одразу ставиться закриваюча лімітка на «ціна входу + тейк» — позиція закривається тільки в плюс, стопа немає.
 Бот нічого не скасовує і не переставляє: вхідні ордери стоять де поставлені, тейки теж. «Стоп» лише зупиняє нові ордери.</p>"""
 

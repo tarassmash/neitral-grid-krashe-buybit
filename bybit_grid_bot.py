@@ -926,7 +926,7 @@ def main():
 
 OFF_PCT = 0.03        # вхідна лімітка стоїть на 0.03% глибше найкращої ціни
 DRIFT_PCT = 0.06      # вхідну лімітку перевиставляємо, якщо ціна пішла від неї далі ніж на 0.06%
-TOP_N = 10
+TOP_N = 1
 
 
 def _cancel(s, sym, oid):
@@ -1028,7 +1028,7 @@ def run_turbo(s, inst, market, base):
                 time.sleep(1)
                 continue
             if not paused and not syms:
-                web.update(state="шукаю топ-10 найрухливіших монет…", error="")
+                web.update(state="шукаю найрухливішу монету…", error="")
                 try:
                     run_scan(market, inst, 0.3)
                     cands = [r["symbol"] for r in web.SCAN["rows"]][:TOP_N]
