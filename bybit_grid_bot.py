@@ -852,7 +852,7 @@ def main():
     p.add_argument("--max-minutes", type=float, default=1e9, help="макс. жизнь сетки, мин (по умолчанию без лимита)")
     p.add_argument("--pos-tp-levels", type=float, default=2, help="трейлинг: позиция не меньше N уровней")
     p.add_argument("--poll", type=float, default=1, help="опрос ордеров, сек")
-    p.add_argument("--shift-steps", type=float, default=1, help="сдвиг, когда цена дальше края на N шагов")
+    p.add_argument("--shift-steps", type=float, default=0.25, help="сдвиг, когда цена дальше края на N шагов")
     p.add_argument("--shift-sec", type=float, default=0)
     p.add_argument("--chase-sec", type=float, default=1.5, help="сколько ждать мейкер-лимитку перед перестановкой")
     p.add_argument("--chase-tries", type=int, default=5, help="мейкер-попыток, потом быстрая лимитка через спред")
