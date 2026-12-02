@@ -836,6 +836,7 @@ def params_ns(base):
     ns.max_loss = float(pr["max_loss"])
     ns.lotk = float(pr["lotk"])
     ns.deposit_pct = float(pr["deposit_pct"])
+    ns.leverage = float(pr["leverage"])          # плече з сторінки (1–100)
     ns.width_pct = float(pr["width_pct"])
     ns.budget = 1.0                      # маржа сетки задаётся ниже через size (в $)
     return ns
@@ -863,7 +864,7 @@ def main():
     p.add_argument("--keep-on-exit", action="store_true", help="Ctrl+C не закрывает сетку")
     argv = sys.argv[1:] or normalize_args(os.getenv("BOT_ARGS", ""), p)
     base, unknown = p.parse_known_args(argv)
-    base.leverage = 3.0                  # плечо всегда 3x
+    base.leverage = float(web.PARAMS["leverage"])
     base.fixed_step = 0
     base.nn = base.ai = False
 
@@ -888,7 +889,7 @@ def main():
     signal.signal(signal.SIGTERM, _term)
 
     s = HTTP(testnet=not live, api_key=key, api_secret=sec)
-    log.info("Режим: %s%s | плечо %sx | ручное управление", "РЕАЛЬНЫЙ СЧЁТ" if live else "TESTNET",
+    log.info("Режим: %s%s | плечо %sx (задаётся на странице) | ручное управление", "РЕАЛЬНЫЙ СЧЁТ" if live else "TESTNET",
              " (dry-run)" if base.dry else "", base.leverage)
     err = check_access(s, base)
     if err:
@@ -937,7 +938,7 @@ def main():
                 web.CONTROL["paused"] = True
                 continue
             margin = free * a.deposit_pct / 100 / want
-            web.update(budget=round(margin, 2))
+            web.update(budget=round(margin, 2), leverage=a.leverage)
             log.info("Старт: %d сіток, маржа %.2f$ кожна (%g%% вільних %.2f$ / %d)", want, margin, a.deposit_pct, free, want)
             errors = []
             for sym in cands:
