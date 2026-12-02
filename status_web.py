@@ -186,6 +186,7 @@ def render():
 <form class="ctrl" method="post">{key_input}
   <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>Старт</button>
   <button formaction="/api/start5" class="start" {'disabled' if not paused else ''}>Старт топ-5</button>
+  <button formaction="/api/start10" class="start" {'disabled' if not paused else ''}>Старт топ-10</button>
   <button formaction="/api/stop" class="stop" {'disabled' if paused else ''}>Стоп</button>
   <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'Сітка працює'}</span>{msg}
 </form>
@@ -394,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
                 CONTROL["msg"] = "Шукаю монети з найбільшою кількістю рухів за 30 хв…"
         elif self.path.startswith("/api/start"):
             if CONTROL["paused"]:
-                CONTROL["top"] = 5 if self.path.startswith("/api/start5") else 0
+                CONTROL["top"] = 10 if self.path.startswith("/api/start10") else 5 if self.path.startswith("/api/start5") else 0
                 set_params(form)
                 CONTROL["paused"] = False
                 CONTROL["msg"] = "Запущен"
