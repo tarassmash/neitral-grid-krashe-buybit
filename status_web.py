@@ -24,14 +24,14 @@ STATUS = {
     "state": "запуск",
     "error": "",
     "scan": {"time": None, "checked": 0, "passed": 0, "top": []},
-    "grid": None,
+    "grids": {},
     "history": [],
 }
 LOGS = collections.deque(maxlen=400)
 LOCK = threading.Lock()
 
 # Управление со страницы. paused=True: бот закрывает текущую сетку и не открывает новые.
-CONTROL = {"paused": os.getenv("START_PAUSED", "") == "1", "msg": "", "symbol": ""}
+CONTROL = {"paused": os.getenv("START_PAUSED", "") == "1", "msg": "", "symbol": "", "top": 0}
 SYMBOL_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "manual_symbol.txt")
 try:
     with open(SYMBOL_FILE, encoding="utf-8") as _f:
@@ -96,6 +96,11 @@ def set_params(form):
         pass
 
 
+def set_grid(sym, d):
+    with LOCK:
+        STATUS["grids"][sym] = d
+
+
 def update(**kw):
     with LOCK:
         STATUS.update(kw)
@@ -132,26 +137,22 @@ def _fmt(v, nd=4):
 
 def render():
     s = snapshot()
-    g = s.get("grid")
-    if g:
-        grid_html = f"""
-        <div class="kv">
-          <div><span>Монета</span><b>{escape(g['symbol'])}</b></div>
-          <div><span>Диапазон</span><b>{_fmt(g['lower'])} … {_fmt(g['upper'])}</b></div>
-          <div><span>Уровней</span><b>{g['levels']}</b></div>
-          <div><span>Шаг</span><b>{g['step_pct']:.3f}%</b></div>
+    parts = []
+    for g in (s.get("grids") or {}).values():
+        parts.append(f"""
+        <h2 style="margin-top:12px">{escape(g['symbol'])}</h2><div class="kv">
+          <div><span>Діапазон</span><b>{_fmt(g['lower'])} … {_fmt(g['upper'])}</b></div>
+          <div><span>Рівнів</span><b>{g['levels']}</b></div>
+          <div><span>Крок</span><b>{g['step_pct']:.3f}%</b></div>
           <div><span>Маржа</span><b>{_fmt(g.get('budget'))} $</b></div>
-          <div><span>Средний лот</span><b>{escape(str(g['qty']))}</b></div>
-          <div><span>Ордеров открыто</span><b>{g.get('open_orders', '—')}</b></div>
-          <div><span>Исполнений</span><b>{g.get('fills', 0)}</b></div>
-          <div><span>PnL сетки ≈</span><b class="{'pos' if g.get('profit', 0) >= 0 else 'neg'}">{g.get('profit', 0):.3f} $</b></div>
-          <div><span>Позиция</span><b>{_fmt(g.get('net', 0))}</b></div>
-          <div><span>Сдвигов за ценой</span><b>{g.get('shifts', 0)}</b></div>
-          <div><span>Работает</span><b>{(time.time() - g['started']) / 60:.0f} мин</b></div>
-          {f'<div><span>Закрываю лимитками</span><b class="neg">{escape(g["closing"])}</b></div>' if g.get('closing') else ''}
-        </div>"""
-    else:
-        grid_html = '<p class="muted">Сітки немає. Впиши монету, задай параметри й натисни «Старт».</p>'
+          <div><span>Ордерів відкрито</span><b>{g.get('open_orders', '—')}</b></div>
+          <div><span>Виконань</span><b>{g.get('fills', 0)}</b></div>
+          <div><span>PnL сітки ≈</span><b class="{'pos' if g.get('profit', 0) >= 0 else 'neg'}">{g.get('profit', 0):.3f} $</b></div>
+          <div><span>Позиція</span><b>{_fmt(g.get('net', 0))}</b></div>
+          <div><span>Працює</span><b>{(time.time() - g['started']) / 60:.0f} хв</b></div>
+          {f'<div><span>Закриваю лімітками</span><b class="neg">{escape(g["closing"])}</b></div>' if g.get('closing') else ''}
+        </div>""")
+    grid_html = "".join(parts) or '<p class="muted">Сіток немає. Впиши монету й натисни «Старт» або «Старт топ-5».</p>'
 
     hist = "".join(
         f"<tr><td>{escape(h['time'])}</td><td>{escape(h['symbol'])}</td><td>{h['fills']}</td>"
@@ -182,6 +183,7 @@ def render():
     controls = f"""
 <form class="ctrl" method="post">{key_input}
   <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>Старт</button>
+  <button formaction="/api/start5" class="start" {'disabled' if not paused else ''}>Старт топ-5</button>
   <button formaction="/api/stop" class="stop" {'disabled' if paused else ''}>Стоп</button>
   <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'Сітка працює'}</span>{msg}
 </form>
@@ -254,7 +256,7 @@ pre{{margin:0;max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,mo
   <div><span>Работает</span><b>{s['uptime_min']} мин</b></div>
   <div><span>PnL за сутки (UTC)</span><b>{_fmt(s.get('day_pnl'), 2)} $</b></div>
 </div></div>
-<div class="panel"><h2>Текущая сетка</h2>{grid_html}</div>
+<div class="panel"><h2>Поточні сітки</h2>{grid_html}</div>
 <div class="panel"><h2>Найбільше рухів вгору-вниз за 30 хв{scan_h}</h2>
 <div class="scroll"><table><tr><th>Монета</th><th>Рухів</th><th>Сер. амплітуда</th><th>Діапазон 30хв</th><th>Тренд (ER)</th><th>Оборот 24г</th></tr>{scan_rows}</table></div>
 <p class="muted small">Рух = повний хід вгору або вниз не менше порога. Чим більше рухів і менший тренд (ER), тим краще для сітки. Натисни на монету — вона підставиться в поле.</p></div>
@@ -388,6 +390,8 @@ class Handler(BaseHTTPRequestHandler):
                 CONTROL["msg"] = "Шукаю монети з найбільшою кількістю рухів за 30 хв…"
         elif self.path.startswith("/api/start"):
             if CONTROL["paused"]:
+                CONTROL["top"] = 5 if self.path.startswith("/api/start5") else 0
+                set_params(form)
                 CONTROL["paused"] = False
                 CONTROL["msg"] = "Запущен"
                 logging.getLogger("grid").info("СТАРТ со страницы")

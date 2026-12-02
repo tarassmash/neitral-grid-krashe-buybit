@@ -458,7 +458,7 @@ class Grid:
         return self.realized + (self.price - self.lavg) * self.long + (self.savg - self.price) * self.short
 
     def publish(self):
-        web.update(grid={
+        web.set_grid(self.sym, {
             "symbol": self.sym, "lower": self.lower, "upper": self.upper, "levels": self.n,
             "step_pct": self.step_price / ((self.lower + self.upper) / 2) * 100, "qty": str(self.qty),
             "open_orders": len(self.live), "fills": self.fills, "profit": self.pnl(),
@@ -717,7 +717,7 @@ class Grid:
             web.STATUS["history"].append({"time": time.strftime("%d.%m %H:%M UTC", time.gmtime()), "symbol": self.sym,
                                           "fills": self.fills, "profit": self.pnl(), "reason": reason})
             web.STATUS["history"] = web.STATUS["history"][-100:]
-            web.STATUS["grid"] = None
+            web.STATUS["grids"].pop(self.sym, None)
         return True
 
     def has_position(self):
@@ -903,85 +903,118 @@ def main():
             threading.Thread(target=run_scan, args=(market, inst, float(web.PARAMS["swing_pct"])), daemon=True).start()
     web.SCAN_FN = _scan
 
-    grid = None
+    grids = []
     last_bal = 0.0
     try:
         while True:
             if web.CONTROL["paused"]:
-                web.update(state="на паузе — впиши монету и нажми «Старт»")
+                web.update(state="на паузе — впиши монету и нажми «Старт» або «Старт топ-5»")
                 time.sleep(1)
                 continue
-            sym = web.CONTROL["symbol"]
-            if not sym:
-                web.CONTROL["msg"] = "Спочатку впиши монету і натисни «Зберегти»"
-                web.CONTROL["paused"] = True
-                continue
             a = params_ns(base)
-            if sym not in inst:
-                web.CONTROL["msg"] = f"Монети {sym} немає серед USDT-ф'ючерсів Bybit"
+            top = int(web.CONTROL.get("top") or 0)
+            if top:
+                # топ-N монет за кількістю рухів: свіжий скан, потім сітки на перші, на які вистачає маржі
+                web.update(state=f"шукаю топ-{top} монет за 30 хв…", error="")
+                run_scan(market, inst, float(web.PARAMS["swing_pct"]))
+                cands = [r["symbol"] for r in web.SCAN["rows"]]
+                want = top
+            else:
+                sym = web.CONTROL["symbol"]
+                cands = [sym] if sym else []
+                want = 1
+            if not cands:
+                web.CONTROL["msg"] = "Немає монет: впиши монету або натисни «Знайти волатильні»"
                 web.CONTROL["paused"] = True
                 continue
-            web.update(state="ставлю сетку на " + sym, error="")
+            web.update(state="ставлю сітки…", error="")
             try:
-                price = float(api(s.get_tickers, category=CAT, symbol=sym)["result"]["list"][0]["lastPrice"])
                 free = available(s) if not a.dry else 100.0
-                margin = free * a.deposit_pct / 100
-                half = a.width_pct / 200
-                cand = {"symbol": sym, "price": price, "grids": a.max_levels, "lower": price * (1 - half),
-                        "upper": price * (1 + half), "size": margin}
-                log.info("%s: маржа %.2f$ (%g%% вільних %.2f$), діапазон ±%g%%", sym, margin, a.deposit_pct, free,
-                         a.width_pct / 2)
-                web.update(budget=round(margin, 2))
-                g = Grid(s, a, cand, inst[sym])
-                if not a.dry and g.has_position():
-                    raise ValueError(f"{sym}: уже есть позиция или ордера — сначала закрой их на Bybit")
             except Exception as e:  # noqa: BLE001
-                log.error("Старт не вдався: %s", e)
-                web.update(error=str(e))
-                web.CONTROL["msg"] = "Не вдалося: " + str(e)[:200]
+                log.error("Баланс не отримано: %s", e)
+                web.CONTROL["msg"] = "Баланс не отримано: " + str(e)[:150]
                 web.CONTROL["paused"] = True
                 continue
-            grid = g
-            grid.start(price)
-            web.update(state="сетка работает: " + grid.sym)
+            margin = free * a.deposit_pct / 100 / want
+            web.update(budget=round(margin, 2))
+            log.info("Старт: %d сіток, маржа %.2f$ кожна (%g%% вільних %.2f$ / %d)", want, margin, a.deposit_pct, free, want)
+            errors = []
+            for sym in cands:
+                if len(grids) >= want:
+                    break
+                if sym not in inst:
+                    errors.append(f"{sym}: немає на Bybit")
+                    continue
+                try:
+                    price = float(api(s.get_tickers, category=CAT, symbol=sym)["result"]["list"][0]["lastPrice"])
+                    half = a.width_pct / 200
+                    cand = {"symbol": sym, "price": price, "grids": a.max_levels, "lower": price * (1 - half),
+                            "upper": price * (1 + half), "size": margin}
+                    g = Grid(s, a, cand, inst[sym])
+                    if not a.dry and g.has_position():
+                        raise ValueError(f"{sym}: уже є позиція або ордери — пропускаю")
+                    g.start(price)
+                    grids.append(g)
+                except Exception as e:  # noqa: BLE001
+                    log.info("%s: пропускаю (%s)", sym, str(e)[:160])
+                    errors.append(str(e)[:120])
+            if not grids:
+                log.error("Старт не вдався: %s", "; ".join(errors))
+                web.update(error="; ".join(errors)[:300])
+                web.CONTROL["msg"] = "Не вдалося поставити жодної сітки: " + "; ".join(errors)[:200]
+                web.CONTROL["paused"] = True
+                continue
+            if len(grids) < want:
+                log.warning("Поставлено %d з %d сіток (решта не пройшли за маржею/позицією)", len(grids), want)
+            web.update(state="сітки працюють: " + ", ".join(g.sym for g in grids))
             if a.dry:
-                grid = None
+                grids = []
                 web.CONTROL["paused"] = True
                 continue
 
-            while True:
-                time.sleep(a.poll)
-                reason = "стоп со страницы" if web.CONTROL["paused"] else grid.closing
-                if not reason and web.CONTROL["symbol"] != grid.sym:
-                    reason = "вибрано іншу монету"
-                if not reason:
+            reasons = []
+            while grids:
+                time.sleep(a.poll if len(grids) == 1 else max(a.poll, 2.0))
+                for grid in list(grids):
+                    reason = "стоп со страницы" if web.CONTROL["paused"] else grid.closing
+                    if not reason and not top and web.CONTROL["symbol"] != grid.sym:
+                        reason = "вибрано іншу монету"
+                    if not reason:
+                        try:
+                            grid.sync()
+                            px = grid.last_price()
+                            grid.follow(px)
+                            grid.pos_take(px)
+                            reason = grid.check_exit(px)
+                        except Exception as e:  # noqa: BLE001
+                            log.error("%s: ошибка цикла: %s", grid.sym, e)
+                            continue
+                    if reason:
+                        try:
+                            if grid.close(reason):
+                                grids.remove(grid)
+                                reasons.append(f"{grid.sym}: {reason}")
+                        except Exception as e:  # noqa: BLE001
+                            log.error("%s: ошибка закрытия: %s — повтор", grid.sym, e)
+                if time.time() - last_bal > 60:
+                    last_bal = time.time()
                     try:
-                        grid.sync()
-                        px = grid.last_price()
-                        grid.follow(px)
-                        grid.pos_take(px)
-                        reason = grid.check_exit(px)
-                        if time.time() - last_bal > 60:
-                            last_bal = time.time()
-                            balance(s)
-                    except Exception as e:  # noqa: BLE001
-                        log.error("Ошибка цикла: %s", e)
-                        continue
-                if reason:
-                    try:
-                        if grid.close(reason):
-                            break
-                    except Exception as e:  # noqa: BLE001
-                        log.error("Ошибка закрытия: %s — повтор", e)
-            grid = None
-            web.CONTROL["paused"] = True      # ручной режим: после закрытия новую сетку сам не ставлю
-            web.CONTROL["msg"] = "Сітку закрито: " + reason
-            web.update(state="на паузе — сетка закрыта")
+                        balance(s)
+                    except Exception:  # noqa: BLE001
+                        pass
+            web.CONTROL["paused"] = True      # ручной режим: после закрытия новые сетки сам не ставлю
+            web.CONTROL["top"] = 0
+            web.CONTROL["msg"] = "Сітки закрито: " + "; ".join(reasons)[:200]
+            web.update(state="на паузе — сетки закрыты")
     except KeyboardInterrupt:
         log.info("Остановка…")
-        if grid and not base.keep_on_exit and not base.dry:
-            web.update(state="перезапуск: закрываю позицию лимитками")
-            grid.close("перезапуск/остановка сервиса", timeout=base.term_timeout)
+        if grids and not base.keep_on_exit and not base.dry:
+            web.update(state="перезапуск: закрываю позиции лимитками")
+            for grid in grids:
+                try:
+                    grid.close("перезапуск/остановка сервиса", timeout=base.term_timeout)
+                except Exception as e:  # noqa: BLE001
+                    log.error("%s: не закрыл при остановке: %s", grid.sym, e)
 
 
 if __name__ == "__main__":
