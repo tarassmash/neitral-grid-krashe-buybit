@@ -191,7 +191,7 @@ def render():
 </form>
 <p class="muted small">Одна кнопка: бот бере 10 найрухливіших монет за 30 хв і на кожній ставить вхідні PostOnly-ліміти (лонг нижче, шорт вище ціни).
 Коли вхід виконався, одразу ставиться закриваюча лімітка на «ціна входу + тейк» — позиція закривається тільки в плюс, стопа немає.
-«Стоп» знімає вхідні ордери; тейки відкритих позицій лишаються на біржі й закриють їх тільки в плюс.</p>"""
+Бот нічого не скасовує і не переставляє: вхідні ордери стоять де поставлені, тейки теж. «Стоп» лише зупиняє нові ордери.</p>"""
 
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -369,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/stop"):
             if not CONTROL["paused"]:
                 CONTROL["paused"] = True
-                CONTROL["msg"] = "Зупинка: знімаю вхідні ордери…"
+                CONTROL["msg"] = "Зупинено: нових ордерів не ставлю, поточні лишаються на біржі"
                 logging.getLogger("grid").info("СТОП со страницы")
         elif self.path.startswith("/api/params"):
             raw = (form.get("symbol") or [""])[0]

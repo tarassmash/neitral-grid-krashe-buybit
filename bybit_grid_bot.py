@@ -979,37 +979,21 @@ def manage_leg(s, sym, idx, ins, tk, pos, orders, margin, lev, take, entries):
     long_ = idx == 1
     if (sym, idx) in pos:
         size, avg, _u = pos[(sym, idx)]
-        for o in ents:                                   # позицію не нарощуємо
-            _cancel(s, sym, o["orderId"])
-        base_px = (round_step(avg * (1 + D(take) / 100), tick, ROUND_UP) if long_
-                   else round_step(avg * (1 - D(take) / 100), tick, ROUND_DOWN))
-        px = max(base_px, ask) if long_ else min(base_px, bid)
-        for o in exits:
-            ok_px = D(o["price"])
-            ok_qty = D(o.get("leavesQty") or o["qty"]) == size
-            good = ok_px >= base_px if long_ else ok_px <= base_px
-            near = ok_px <= px * D("1.001") if long_ else ok_px >= px * D("0.999")
-            if ok_qty and good and near and len(exits) == 1:
-                return
-        for o in exits:
-            _cancel(s, sym, o["orderId"])
-        _place(s, sym, "Sell" if long_ else "Buy", size, px, idx, True)
+        covered = sum(D(o.get("leavesQty") or o["qty"]) for o in exits)
+        rest = round_step(size - covered, ins["qty_step"])
+        if rest >= ins["min_qty"]:                      # нічого не скасовуємо: докидаємо тейк на непокритий залишок
+            base_px = (round_step(avg * (1 + D(take) / 100), tick, ROUND_UP) if long_
+                       else round_step(avg * (1 - D(take) / 100), tick, ROUND_DOWN))
+            px = max(base_px, ask) if long_ else min(base_px, bid)
+            _place(s, sym, "Sell" if long_ else "Buy", rest, px, idx, True)
         return
-    for o in exits:
-        _cancel(s, sym, o["orderId"])
-    if not entries:
-        for o in ents:
-            _cancel(s, sym, o["orderId"])
+    if not entries or ents:                             # вхідна лімітка вже стоїть — лишається де є, за ціною не ходить
         return
     off = D(OFF_PCT) / 100
     if long_:
         px = min(round_step(bid * (1 - off), tick, ROUND_DOWN), bid - tick)
     else:
         px = max(round_step(ask * (1 + off), tick, ROUND_UP), ask + tick)
-    if len(ents) == 1 and abs(D(ents[0]["price"]) - px) / px * 100 <= DRIFT_PCT:
-        return
-    for o in ents:
-        _cancel(s, sym, o["orderId"])
     qty = round_step(D(margin) * D(lev) / 2 / px, ins["qty_step"])
     if qty < ins["min_qty"] or qty * px < ins["min_notional"] * D("1.05"):
         raise ValueError(f"{sym}: лот {qty} замалий (мін. {ins['min_qty']} / {ins['min_notional']}$) — збільш плече або вибери іншу монету")
@@ -1123,22 +1107,14 @@ def run_turbo(s, inst, market, base):
                 with web.LOCK:
                     web.STATUS["grids"].clear()
                 held = sorted({k[0] for k in pos})
-                web.CONTROL["msg"] = ("Зупинено. На біржі лишились тейки по: " + ", ".join(held)) if held else "Зупинено, позицій немає"
+                web.CONTROL["msg"] = ("Зупинено, ордери лишились на біржі. Відкриті позиції: " + ", ".join(held)) if held else "Зупинено, позицій немає"
                 web.update(state="на паузі")
-                log.info("СТОП: вхідні ордери зняті, відкриті позиції: %s", ", ".join(held) or "немає")
+                log.info("СТОП: нових ордерів не ставлю, ордери на біржі не чіпаю; відкриті позиції: %s", ", ".join(held) or "немає")
                 syms = []
                 continue
             time.sleep(3)
     except KeyboardInterrupt:
-        log.info("Зупинка сервісу: знімаю вхідні ордери (тейки лишаються на біржі)")
-        try:
-            _tk, _pos, orders = fetch_state(s)
-            for (sym, _i), lst in orders.items():
-                for o in lst:
-                    if sym in syms and not o.get("reduceOnly"):
-                        _cancel(s, sym, o["orderId"])
-        except Exception as e:  # noqa: BLE001
-            log.error("Не зняв вхідні ордери: %s", e)
+        log.info("Зупинка сервісу: ордери не чіпаю, усе лишається на біржі")
 
 
 if __name__ == "__main__":
