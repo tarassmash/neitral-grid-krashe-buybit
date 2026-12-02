@@ -318,6 +318,8 @@ class Grid:
         # тейк-профит сетки от нейросети (% от объёма); иначе — --tp-usdt
         self.tp_usdt = (self.budget * self.lev * float(cfg["tp"]) / 100 if cfg.get("tp")
                         else (a.tp_usdt if a.tp_usdt > 0 else None))
+        if not cfg.get("tp") and getattr(a, "tp_pct", 0) > 0:      # швидкий тейк: % від маржі сітки
+            self.tp_usdt = self.budget * a.tp_pct / 100
         lo, hi = float(cand["lower"]), float(cand["upper"])
         if getattr(a, "fixed_step", 0) > 0:
             # фиксированная сетка: 2 ордера Buy ниже и 2 Sell выше цены, шаг fixed_step %, дальний лот в 2 раза больше ближнего
@@ -834,6 +836,7 @@ def params_ns(base):
     ns.pos_tp = float(pr["pos_tp"])
     ns.trail_pull = float(pr["trail_pull"])
     ns.max_loss = float(pr["max_loss"])
+    ns.tp_pct = float(pr["tp_pct"])
     ns.lotk = float(pr["lotk"])
     ns.deposit_pct = float(pr["deposit_pct"])
     ns.leverage = float(pr["leverage"])          # плече з сторінки (1–100)
@@ -996,6 +999,19 @@ def main():
                             if grid.close(reason):
                                 grids.remove(grid)
                                 reasons.append(f"{grid.sym}: {reason}")
+                                if reason.startswith("тейк-профит") and not web.CONTROL["paused"]:
+                                    # прибуток зафіксовано — одразу ставлю свіжу сітку на тій самій монеті
+                                    try:
+                                        px0 = float(api(s.get_tickers, category=CAT, symbol=grid.sym)["result"]["list"][0]["lastPrice"])
+                                        h = a.width_pct / 200
+                                        ng = Grid(s, a, {"symbol": grid.sym, "price": px0, "grids": a.max_levels,
+                                                         "lower": px0 * (1 - h), "upper": px0 * (1 + h),
+                                                         "size": grid.budget}, inst[grid.sym])
+                                        ng.start(px0)
+                                        grids.append(ng)
+                                        log.info("%s: нова сітка після тейка", grid.sym)
+                                    except Exception as e:  # noqa: BLE001
+                                        log.error("%s: не вдалося перезапустити сітку: %s", grid.sym, e)
                         except Exception as e:  # noqa: BLE001
                             log.error("%s: ошибка закрытия: %s — повтор", grid.sym, e)
                 if time.time() - last_bal > 60:
