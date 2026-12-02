@@ -31,7 +31,7 @@ LOGS = collections.deque(maxlen=400)
 LOCK = threading.Lock()
 
 # Управление со страницы. paused=True: бот закрывает текущую сетку и не открывает новые.
-CONTROL = {"paused": os.getenv("START_PAUSED", "") == "1", "msg": "", "symbol": "", "top": 0}
+CONTROL = {"paused": True, "msg": "", "symbol": "", "top": 0}
 SYMBOL_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "manual_symbol.txt")
 try:
     with open(SYMBOL_FILE, encoding="utf-8") as _f:
