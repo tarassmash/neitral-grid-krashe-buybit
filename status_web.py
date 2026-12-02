@@ -182,7 +182,6 @@ def render():
     controls = f"""
 <form class="ctrl" method="post">{key_input}
   <button formaction="/api/start" class="start" {'disabled' if not paused else ''}>СТАРТ ТУРБО (топ-10)</button>
-  <button formaction="/api/stop" class="stop" {'disabled' if paused else ''}>Стоп</button>
   <span class="cstate {'off' if paused else 'on'}">{'На паузі' if paused else 'ТУРБО працює'}</span>{msg}
 </form>
 <form class="ctrl pform" method="post" style="margin-top:10px">{'<input type="hidden" name="key">' if CONTROL_KEY else ''}
@@ -191,7 +190,7 @@ def render():
 </form>
 <p class="muted small">Одна кнопка: бот бере 10 найрухливіших монет за 30 хв і на кожній ставить вхідні PostOnly-ліміти (лонг нижче, шорт вище ціни).
 Коли вхід виконався, одразу ставиться закриваюча лімітка на «ціна входу + тейк» — позиція закривається тільки в плюс, стопа немає.
-«Стоп» знімає вхідні ордери, а тейки відкритих позицій лишаються на біржі.</p>"""
+Кнопки «Стоп» немає: бот працює, поки його не вимкнуть у Railway.</p>"""
 
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -367,10 +366,7 @@ class Handler(BaseHTTPRequestHandler):
         if CONTROL_KEY and not hmac.compare_digest(key, CONTROL_KEY):
             CONTROL["msg"] = "Неверный ключ управления"
         elif self.path.startswith("/api/stop"):
-            if not CONTROL["paused"]:
-                CONTROL["paused"] = True
-                CONTROL["msg"] = "Остановка: снимаю ордера и закрываю позицию…"
-                logging.getLogger("grid").info("СТОП со страницы")
+            pass          # кнопки «Стоп» більше немає
         elif self.path.startswith("/api/params"):
             raw = (form.get("symbol") or [""])[0]
             sym = "".join(ch for ch in raw.upper() if ch.isalnum())
