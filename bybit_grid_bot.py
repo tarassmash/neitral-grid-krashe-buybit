@@ -847,9 +847,7 @@ def params_ns(base):
         # УЛЬТРА: вузька сітка, швидкий тейк, ордери тільки PostOnly (мейкер ~0.02%, без тейкера), без трейлінгу
         ns.max_levels, ns.width_pct, ns.lotk = 4, 0.8, 1.0
         ns.tp_pct, ns.pos_tp = 1.5, 0.0
-        ns.max_loss = min(ns.max_loss, 10.0) if ns.max_loss > 0 else 10.0
         ns.postonly = True
-        ns.chase_tries = max(ns.chase_tries, 15)
         ns.fee = 0.02
     ns.budget = 1.0                      # маржа сетки задаётся ниже через size (в $)
     return ns
@@ -865,7 +863,7 @@ def main():
     p.add_argument("--shift-steps", type=float, default=0.25, help="сдвиг, когда цена дальше края на N шагов")
     p.add_argument("--shift-sec", type=float, default=0)
     p.add_argument("--chase-sec", type=float, default=1.5, help="сколько ждать мейкер-лимитку перед перестановкой")
-    p.add_argument("--chase-tries", type=int, default=5, help="мейкер-попыток, потом быстрая лимитка через спред")
+    p.add_argument("--chase-tries", type=int, default=10**9, help="мейкер-попыток, потом быстрая лимитка через спред")
     p.add_argument("--chase-slip", type=int, default=5, help="быстрая лимитка: макс. тиков за лучшей ценой")
     p.add_argument("--close-timeout", type=float, default=120, help="сек на одну серию догона")
     p.add_argument("--fee", type=float, default=0.055, help="комиссия, %%")
