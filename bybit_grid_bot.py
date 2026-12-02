@@ -903,6 +903,7 @@ def main():
             threading.Thread(target=run_scan, args=(market, inst, float(web.PARAMS["swing_pct"])), daemon=True).start()
     web.SCAN_FN = _scan
 
+    day_pnl()                            # підвантажити PnL за сьогодні (UTC) для показу на сторінці
     grids = []
     last_bal = 0.0
     try:

@@ -169,6 +169,7 @@ def render():
     scan_h = (" · йде скан…" if sc.get("running") else
               (f" · {time.strftime('%H:%M:%S UTC', time.gmtime(sc['time']))}, перевірено {sc.get('checked', 0)}, поріг {sc.get('th')}%"
                if sc.get("time") else "")) + (f" · помилка: {escape(sc['error'])}" if sc.get("error") else "")
+    today = float(s.get("day_pnl") or 0) + sum(float(g.get("profit") or 0) for g in (s.get("grids") or {}).values())
     err = f'<div class="err">{escape(s["error"])}</div>' if s["error"] else ""
     logs = escape("\n".join(reversed(s["logs"])))
     live = "РЕАЛЬНЫЙ" in str(s["mode"])
@@ -203,6 +204,7 @@ def render():
 <style>
 :root{{--bg:#0e1412;--panel:#151d1a;--fg:#e2eae6;--muted:#8a9a93;--line:#24302b;--acc:#34c79c;--pos:#3fcf8e;--neg:#ef6b62;--warn:#e5a83b}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;padding:16px}}
+.daybadge{{position:fixed;top:10px;right:10px;z-index:50;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 12px;text-align:right;box-shadow:0 2px 10px #0008}}.daybadge small{{display:block;color:var(--muted);font-size:10px}}.daybadge b{{font-size:20px}}.daybadge.pos b{{color:var(--pos)}}.daybadge.neg b{{color:var(--neg)}}
 .pform{{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}}.pf{{display:flex;flex-direction:column;font-size:11px;color:var(--muted);gap:3px}}.pf input{{width:110px}}
 .wrap{{max-width:1000px;margin:0 auto;display:grid;gap:14px}}
 h1{{margin:0;font-size:20px}}h2{{margin:0 0 10px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}}
@@ -264,6 +266,7 @@ pre{{margin:0;max-height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,mo
 <div class="scroll"><table><tr><th>Время</th><th>Монета</th><th>Исполн.</th><th>Прибыль ≈</th><th>Причина</th></tr>{hist}</table></div></div>
 <div class="panel"><h2>Лог (новое сверху)</h2><pre>{logs}</pre></div>
 <p class="muted">Страница обновляется каждые 5 сек. Прибыль — оценка бота; точные цифры в истории Bybit.</p>
+<div class="daybadge {'pos' if today >= 0 else 'neg'}"><small>Сьогодні (UTC)</small><b>{'+' if today >= 0 else '−'}{abs(today):.2f} $</b></div>
 </div>
 <script>
 // Обновление без перезагрузки: раз в 5 сек подменяем содержимое на месте и оставляем на экране то,
